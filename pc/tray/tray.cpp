@@ -1,0 +1,467 @@
+// VirCam tray app: a notification-area icon that runs the HostEngine in the background, plus a
+// preview window showing the phone camera picture. Left click (or the menu) toggles the preview.
+//
+//   vircam_tray [--adb <adb.exe>] [--apk <vircam.apk>]
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <windows.h>
+#include <shellapi.h>
+#include <objbase.h>
+
+#include "core/host_engine.h"
+
+using namespace vircam;
+
+namespace {
+
+constexpr UINT WM_APP_TRAY = WM_APP + 1;
+constexpr UINT WM_APP_STATUS = WM_APP + 2;
+constexpr UINT WM_APP_FRAME = WM_APP + 3;
+
+constexpr UINT kMenuTogglePreview = 101;
+constexpr UINT kMenuSwitchCamera = 102;
+constexpr UINT kMenuReconnect = 103;
+constexpr UINT kMenuExit = 104;
+constexpr UINT kIconId = 101;
+
+HINSTANCE g_instance = nullptr;
+HWND g_mainWindow = nullptr;
+HWND g_previewWindow = nullptr;
+NOTIFYICONDATAW g_nid{};
+UINT g_taskbarCreated = 0;
+bool g_trayAdded = false;
+WCHAR g_trayTip[128] = L"";
+
+HostEngine* g_engine = nullptr;
+std::mutex g_statusMutex;
+HostStatus g_status;
+
+std::mutex g_frameMutex;
+std::vector<uint8_t> g_frame; // BGRA, top-down
+int g_frameWidth = 0;
+int g_frameHeight = 0;
+std::atomic<bool> g_previewVisible{false};
+
+HostStatus CurrentStatus() {
+    std::lock_guard<std::mutex> lock(g_statusMutex);
+    return g_status;
+}
+
+std::wstring Widen(const std::string& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring result(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), result.data(), length);
+    return result;
+}
+
+// ---- tray icon ----------------------------------------------------------------------------------
+
+std::wstring BuildTooltip(const HostStatus& s) {
+    std::wstring text = L"VirCam";
+    switch (s.state) {
+    case HostStatus::State::Starting:
+        text += L" — 正在启动…";
+        break;
+    case HostStatus::State::NoPhone:
+        text += L" — 等待手机（连接 USB 并允许 USB 调试）";
+        break;
+    case HostStatus::State::Connecting:
+        text += L" — 正在连接手机…";
+        break;
+    case HostStatus::State::Streaming: {
+        wchar_t buffer[96];
+        swprintf(buffer, 96, L" — %u×%u · %u fps%s", s.width, s.height, s.fps, s.consumers > 0 ? L" · 使用中" : L"");
+        text += buffer;
+        break;
+    }
+    case HostStatus::State::Stopped:
+        text += L" — 已停止";
+        break;
+    case HostStatus::State::Error:
+        text += L" — 出错：" + Widen(s.detail);
+        break;
+    }
+    if (text.size() > 127) {
+        text.resize(127);
+    }
+    return text;
+}
+
+void UpdateTray(const HostStatus& status) {
+    const std::wstring tip = BuildTooltip(status);
+    if (tip == g_trayTip) {
+        return;
+    }
+    wcscpy_s(g_trayTip, tip.c_str());
+    wcscpy_s(g_nid.szTip, tip.c_str());
+    if (g_trayAdded) {
+        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    }
+}
+
+void AddTrayIcon() {
+    g_nid = {};
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = g_mainWindow;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uCallbackMessage = WM_APP_TRAY;
+    g_nid.hIcon = LoadIconW(g_instance, MAKEINTRESOURCEW(kIconId));
+    if (!g_nid.hIcon) {
+        g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    }
+    wcscpy_s(g_nid.szTip, L"VirCam");
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    g_trayAdded = true;
+    g_trayTip[0] = L'\0'; // force the tooltip refresh
+    UpdateTray(CurrentStatus());
+}
+
+// ---- preview window -----------------------------------------------------------------------------
+
+void SetPreviewVisible(bool visible) {
+    g_previewVisible = visible;
+    if (g_engine) {
+        g_engine->SetPreviewEnabled(visible);
+    }
+    if (visible) {
+        ShowWindow(g_previewWindow, SW_SHOW);
+        SetForegroundWindow(g_previewWindow);
+    } else {
+        ShowWindow(g_previewWindow, SW_HIDE);
+    }
+    InvalidateRect(g_previewWindow, nullptr, FALSE);
+}
+
+void TogglePreview() {
+    SetPreviewVisible(!g_previewVisible);
+}
+
+void PaintPreview(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT client;
+    GetClientRect(hwnd, &client);
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
+
+    // Double-buffered so the 30 fps frames do not flicker.
+    HDC memory = CreateCompatibleDC(dc);
+    HBITMAP bitmap = CreateCompatibleBitmap(dc, width, height);
+    HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
+    RECT full{0, 0, width, height};
+    FillRect(memory, &full, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+
+    bool drew = false;
+    {
+        std::lock_guard<std::mutex> lock(g_frameMutex);
+        if (!g_frame.empty() && g_frameWidth > 0 && g_frameHeight > 0) {
+            const double scale = std::min(static_cast<double>(width) / g_frameWidth,
+                                          static_cast<double>(height) / g_frameHeight);
+            const int targetWidth = std::max(1, static_cast<int>(g_frameWidth * scale));
+            const int targetHeight = std::max(1, static_cast<int>(g_frameHeight * scale));
+            const int left = (width - targetWidth) / 2;
+            const int top = (height - targetHeight) / 2;
+
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = g_frameWidth;
+            info.bmiHeader.biHeight = -g_frameHeight; // top-down rows
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            SetStretchBltMode(memory, HALFTONE);
+            SetBrushOrgEx(memory, 0, 0, nullptr);
+            StretchDIBits(memory, left, top, targetWidth, targetHeight, 0, 0, g_frameWidth, g_frameHeight,
+                          g_frame.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+            drew = true;
+        }
+    }
+    if (!drew) {
+        const HostStatus status = CurrentStatus();
+        std::wstring text = L"正在等待手机画面…";
+        switch (status.state) {
+        case HostStatus::State::NoPhone:
+            text = L"未检测到手机\n请用数据线连接手机，并在手机上允许 USB 调试";
+            break;
+        case HostStatus::State::Connecting:
+            text = L"正在连接手机…";
+            break;
+        case HostStatus::State::Starting:
+            text = L"正在启动…";
+            break;
+        case HostStatus::State::Error:
+            text = L"出错了：" + Widen(status.detail);
+            break;
+        case HostStatus::State::Stopped:
+            text = L"已停止";
+            break;
+        default:
+            break;
+        }
+        SetBkMode(memory, TRANSPARENT);
+        SetTextColor(memory, RGB(220, 220, 220));
+        DrawTextW(memory, text.c_str(), -1, &full, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+    }
+
+    BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+    SelectObject(memory, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    EndPaint(hwnd, &ps);
+}
+
+LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_APP_FRAME:
+        if (g_previewVisible) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_CLOSE:
+        SetPreviewVisible(false); // closing the preview only hides it; the tray keeps running
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        PaintPreview(hwnd);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+}
+
+// ---- tray menu and the hidden host window -------------------------------------------------------
+
+void ShowTrayMenu() {
+    const HostStatus status = CurrentStatus();
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | (g_previewVisible ? MF_CHECKED : 0), kMenuTogglePreview, L"显示预览");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuSwitchCamera,
+                status.facing == "front" ? L"切换到后置摄像头" : L"切换到前置摄像头");
+    AppendMenuW(menu, MF_STRING, kMenuReconnect, L"重新连接手机");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
+
+    POINT point{};
+    GetCursorPos(&point);
+    SetForegroundWindow(g_mainWindow);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, 0, g_mainWindow, nullptr);
+    DestroyMenu(menu);
+    PostMessageW(g_mainWindow, WM_NULL, 0, 0);
+}
+
+LRESULT CALLBACK MainWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == g_taskbarCreated) {
+        g_trayAdded = false;
+        AddTrayIcon(); // Explorer restarted: put the icon back
+        return 0;
+    }
+    switch (message) {
+    case WM_APP_TRAY:
+        if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
+            TogglePreview();
+        } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+            ShowTrayMenu();
+        }
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case kMenuTogglePreview:
+            TogglePreview();
+            return 0;
+        case kMenuSwitchCamera: {
+            const HostStatus status = CurrentStatus();
+            if (g_engine) {
+                g_engine->SwitchCamera(status.facing == "front" ? "back" : "front");
+            }
+            return 0;
+        }
+        case kMenuReconnect:
+            if (g_engine) {
+                g_engine->Reconnect();
+            }
+            return 0;
+        case kMenuExit:
+            DestroyWindow(hwnd);
+            return 0;
+        default:
+            break;
+        }
+        break;
+    case WM_APP_STATUS: {
+        const HostStatus status = CurrentStatus();
+        UpdateTray(status);
+        if (g_previewWindow) {
+            std::wstring title = L"VirCam 预览";
+            if (status.state == HostStatus::State::Streaming) {
+                wchar_t buffer[64];
+                swprintf(buffer, 64, L" — %u×%u · %u fps", status.width, status.height, status.fps);
+                title += buffer;
+            }
+            SetWindowTextW(g_previewWindow, title.c_str());
+            InvalidateRect(g_previewWindow, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+}
+
+// ---- notification helpers from the engine (called on the engine thread) --------------------------
+
+void OnStatus(const HostStatus& status) {
+    {
+        std::lock_guard<std::mutex> lock(g_statusMutex);
+        g_status = status;
+    }
+    PostMessageW(g_mainWindow, WM_APP_STATUS, 0, 0);
+}
+
+void OnPreview(const uint8_t* bgra, int width, int height) {
+    const size_t bytes = static_cast<size_t>(width) * height * 4;
+    {
+        std::lock_guard<std::mutex> lock(g_frameMutex);
+        g_frame.assign(bgra, bgra + bytes);
+        g_frameWidth = width;
+        g_frameHeight = height;
+    }
+    PostMessageW(g_previewWindow, WM_APP_FRAME, 0, 0);
+}
+
+// ---- options ------------------------------------------------------------------------------------
+
+std::wstring ExePath() {
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return path;
+}
+
+std::wstring ExeDirectory() {
+    std::wstring path = ExePath();
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? L"." : path.substr(0, slash);
+}
+
+bool FileExistsW(const std::wstring& path) {
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::string Narrow(const std::wstring& text) {
+    const int length = WideCharToMultiByte(CP_ACP, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    std::string result(static_cast<size_t>(length), '\0');
+    WideCharToMultiByte(CP_ACP, 0, text.c_str(), static_cast<int>(text.size()), result.data(), length, nullptr, nullptr);
+    return result;
+}
+
+HostOptions DefaultOptions() {
+    HostOptions options;
+    const std::wstring directory = ExeDirectory();
+    const std::wstring localAdb = directory + L"\\adb.exe";
+    if (FileExistsW(localAdb)) {
+        options.adbPath = Narrow(localAdb);
+    } else if (const char* local = std::getenv("LOCALAPPDATA")) {
+        options.adbPath = std::string(local) + "\\Android\\Sdk\\platform-tools\\adb.exe";
+    }
+    const std::wstring localApk = directory + L"\\vircam.apk";
+    if (FileExistsW(localApk)) {
+        options.apkPath = Narrow(localApk);
+    }
+    return options;
+}
+
+void ApplyCommandLine(HostOptions& options) {
+    int count = 0;
+    LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (arguments == nullptr) {
+        return;
+    }
+    for (int i = 1; i + 1 < count; ++i) {
+        if (wcscmp(arguments[i], L"--adb") == 0) {
+            options.adbPath = Narrow(arguments[++i]);
+        } else if (wcscmp(arguments[i], L"--apk") == 0) {
+            options.apkPath = Narrow(arguments[++i]);
+        }
+    }
+    LocalFree(arguments);
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    g_instance = instance;
+
+    HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\VirCamTrayInstance");
+    if (singleInstance != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+        MessageBoxW(nullptr, L"VirCam 已经在运行（请查看任务栏通知区域）。", L"VirCam", MB_ICONINFORMATION | MB_OK);
+        CloseHandle(singleInstance);
+        return 0;
+    }
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSW mainClass{};
+    mainClass.lpfnWndProc = MainWndProc;
+    mainClass.hInstance = instance;
+    mainClass.lpszClassName = L"VirCamTrayHost";
+    RegisterClassW(&mainClass);
+    // A hidden top-level window (not HWND_MESSAGE) so it receives the TaskbarCreated broadcast.
+    g_mainWindow = CreateWindowExW(0, L"VirCamTrayHost", L"VirCam", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+
+    WNDCLASSW previewClass{};
+    previewClass.lpfnWndProc = PreviewWndProc;
+    previewClass.hInstance = instance;
+    previewClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    previewClass.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    previewClass.lpszClassName = L"VirCamPreviewWnd";
+    RegisterClassW(&previewClass);
+    g_previewWindow = CreateWindowExW(WS_EX_APPWINDOW, L"VirCamPreviewWnd", L"VirCam 预览", WS_OVERLAPPEDWINDOW,
+                                      CW_USEDEFAULT, CW_USEDEFAULT, 1000, 600, nullptr, nullptr, instance, nullptr);
+
+    AddTrayIcon();
+
+    HostOptions options = DefaultOptions();
+    ApplyCommandLine(options);
+    g_engine = new HostEngine(options, OnStatus, OnPreview);
+    std::thread engineThread([] { g_engine->Run(); });
+
+    MSG message;
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+
+    g_engine->RequestStop();
+    if (engineThread.joinable()) {
+        engineThread.join();
+    }
+    delete g_engine;
+    g_engine = nullptr;
+    if (g_previewWindow) {
+        DestroyWindow(g_previewWindow);
+        g_previewWindow = nullptr;
+    }
+    if (g_trayAdded) {
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    }
+    if (singleInstance) {
+        CloseHandle(singleInstance);
+    }
+    CoUninitialize();
+    return 0;
+}
