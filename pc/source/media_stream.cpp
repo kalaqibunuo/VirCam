@@ -261,24 +261,39 @@ HRESULT MediaStream::SetAllocator(IUnknown* allocator) {
 
 void MediaStream::OnFrame(const frame_wire::Frame& header, const uint8_t* nv12) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!queue_ || state_ != MF_STREAM_STATE_RUNNING) {
+    if (!queue_ || state_ != MF_STREAM_STATE_RUNNING || nv12 == nullptr) {
         return;
     }
-    if (header.width != format_.width || header.height != format_.height || nv12 == nullptr) {
-        return; // the phone changed format; the advertised type stays until consumers reconnect
+    // The phone may change its picture size while a consumer keeps the type it was started with
+    // (e.g. the user picks another resolution in the tray). Fit such frames into the advertised
+    // size; a consumer that starts later is given the new size natively.
+    frame_wire::Frame fitted = header;
+    if (header.width != format_.width || header.height != format_.height) {
+        scratch_.resize(frame_wire::Nv12Bytes(format_.width, format_.height));
+        Nv12Scale(nv12, static_cast<int>(header.width), static_cast<int>(header.height), static_cast<int>(header.width),
+                  scratch_.data(), static_cast<int>(format_.width), static_cast<int>(format_.height),
+                  static_cast<int>(format_.width));
+        fitted.width = format_.width;
+        fitted.height = format_.height;
+        nv12 = scratch_.data();
+        if (!formatMismatchLogged_) {
+            SourceLog("MediaStream: phone now sends %ux%u, scaling into the advertised %ux%u", header.width, header.height,
+                      format_.width, format_.height);
+            formatMismatchLogged_ = true;
+        }
     }
     ++latestSequence_;
     if (pending_.empty()) {
         auto frame = std::make_unique<Buffered>();
-        frame->header = header;
-        frame->nv12.assign(nv12, nv12 + frame_wire::Nv12Bytes(header.width, header.height));
+        frame->header = fitted;
+        frame->nv12.assign(nv12, nv12 + frame_wire::Nv12Bytes(fitted.width, fitted.height));
         latest_ = std::move(frame);
         return;
     }
     ComPtr<IUnknown> token = pending_.front();
     pending_.pop_front();
     deliveredSequence_ = latestSequence_;
-    DeliverLocked(token.Get(), header, nv12);
+    DeliverLocked(token.Get(), fitted, nv12);
 }
 
 HRESULT MediaStream::DeliverLocked(IUnknown* token, const frame_wire::Frame& header, const uint8_t* nv12) {

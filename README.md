@@ -2,9 +2,10 @@
 
 把 Android 手机的摄像头变成 Windows 电脑的外接摄像头，通过 USB 数据线连接。电脑上看到的设备名是 **「VirCam (Windows 虚拟摄像头)」**，浏览器、腾讯会议、Windows 相机等需要摄像头的应用都可以直接使用。
 
-- 手机端：Camera2 → MediaCodec 硬件编码 H.264，通过 USB（adb 隧道）推到电脑
+- 手机端：前台服务 + Camera2 → GL（自动旋转/镜像）→ MediaCodec 硬件编码 H.264，通过 USB（adb 隧道）推到电脑
 - 电脑端：解码后交给自研的 Media Foundation 虚拟摄像头驱动层（无需内核驱动）
-- 1080p 30 fps，采集到电脑约 80 ms，解码只缓冲 1 帧
+- 1080p 30 fps，从传感器曝光到电脑解码完成约 100 ms，解码只缓冲 1 帧
+- 切后台、熄屏都不断流；记住上次的摄像头、分辨率、码率、镜像和画面方向
 
 ## 系统要求
 
@@ -14,16 +15,19 @@
 | 手机 | Android 8.0（API 26）以上，开启 **USB 调试** 并授权本机 |
 | 连接 | USB 数据线（需要能传数据，不能是纯充电线） |
 
-首次使用时，手机会弹出「允许 USB 调试」授权提示，需要点「允许」。
+首次使用时，手机会弹出「允许 USB 调试」授权提示，需要点「允许」。Android 10 以上手机还需在 USB 连接方式里选择「传输文件」（不能是「仅充电」），否则 adb 看不到设备。
 
 ## 快速开始
 
 1. 手机用数据线连接电脑，USB 调试已授权。
 2. 双击 `run-tray.cmd`（或见下方「从命令行运行」）。
-3. 等几秒，任务栏通知区域出现 VirCam 图标，手机上的 VirCam App 会自动被拉到前台。
+3. 等几秒，任务栏通知区域出现 VirCam 图标，手机上的 VirCam App 会自动被拉到前台（锁屏状态下也会亮屏显示）。
 4. 打开相机 / 浏览器 / 腾讯会议，摄像头选择 **「VirCam (Windows 虚拟摄像头)」**。
+5. 手机可以直接按 Home 切到后台，或者按电源键熄屏，画面都会继续。手机通知栏会有一个 VirCam 常驻通知，上面有「Stop」按钮可以停止。
 
-托盘启动时会自动完成：注册虚拟摄像头 → 在手机上安装并启动 App（App 缺失时）→ 建立 USB 隧道 → 开始推流。断开后会自动重连。
+托盘启动时会自动完成：注册虚拟摄像头 → 在手机上安装并启动 App（App 缺失时）→ 启动手机端前台服务 → 建立 USB 隧道 → 开始推流。断开后会自动重连。
+
+手机重启之后，第一次需要解锁一次（App 要在前台才能启动前台服务），之后就不需要了。
 
 ### 托盘菜单
 
@@ -32,8 +36,16 @@
 | 左键单击图标 | 显示 / 隐藏预览窗口 |
 | 右键 → 显示预览 | 同上 |
 | 右键 → 切换到前置 / 后置摄像头 | 实时切换，不断线 |
+| 右键 → 镜像画面 | 水平翻转（自拍视角） |
+| 右键 → 分辨率 | 1920×1080 / 1440×1080 / 1280×720 / 640×480，实时生效 |
+| 右键 → 码率 | 自动 / 4 / 8 / 16 Mbps |
+| 右键 → 画面方向 | 自动跟随手机方向，或固定为某个方向 |
 | 右键 → 重新连接手机 | 手动断开并重连 |
 | 右键 → 退出 | 停止并注销虚拟摄像头 |
+
+「分辨率 / 码率 / 镜像 / 画面方向」是电脑侧的设置，会被记住（注册表 `HKCU\Software\VirCam`），下次启动沿用；手机端也会记住，所以重连后不会退回默认值。
+
+改分辨率时正在使用摄像头的程序不会中断：已经在采集的程序继续按原来的尺寸收画面（由虚拟摄像头缩放），之后再打开的程序直接得到新尺寸。
 
 请始终通过「退出」关闭程序。直接结束进程会让虚拟摄像头残留在系统里，直到下次重启或重新运行并正常退出。
 
@@ -51,7 +63,27 @@ pc\build\Release\vircam_tray.exe --adb <adb.exe 路径> --apk <vircam.apk 路径
 pc\build\Release\vircam_host.exe --adb <adb.exe> --apk <vircam.apk>
 ```
 
-按 Ctrl+C 退出。可选参数：`--install`（每次连接都重装 APK，开发用）、`--no-camera`（不注册虚拟摄像头，只看日志）、`--serve <文件>`（该文件出现时退出）。
+按 Ctrl+C 退出。可选参数：
+
+| 参数 | 作用 |
+|---|---|
+| `--install` | 每次连接都重装 APK（开发用） |
+| `--no-camera` | 不注册虚拟摄像头，只看日志 |
+| `--serve <文件>` | 该文件出现时退出 |
+| `--video <宽x高[@帧率]>` | 例如 `1280x720`、`1920x1080@60`（帧率取手机支持的最接近值） |
+| `--bitrate <kbps>` | 0 = 自动 |
+| `--mirror` | 镜像 |
+| `--orientation <auto\|0\|90\|180\|270>` | 固定画面方向（手机相对竖直方向顺时针转过的角度） |
+| `--dump <文件.h264>` | 把收到的 H.264 原始流写到文件，方便用 ffprobe 查看 |
+
+这些画面参数会被保存，托盘下次启动时沿用。
+
+运行时在 stdin 输入一行 JSON 可以直接给手机发控制命令，例如：
+
+```
+{"cmd":"camera","facing":"front"}
+{"cmd":"settings","width":1280,"height":720,"fps":30,"bitrateKbps":0,"mirror":true,"orientation":-1}
+```
 
 ## 从源码构建
 
@@ -93,14 +125,18 @@ adb install -r android\app\build\manual\vircam-debug.apk
 ```
 android/                  手机 App（Java）
   app/src/main/java/com/vircam/android/
-    MainActivity.java     界面、权限、日志显示
-    StreamServer.java     本地 socket 服务、帧协议、控制命令
-    CameraEncoder.java    Camera2 → MediaCodec 编码管线
+    StreamService.java    前台服务（camera 类型）：通知、WakeLock，持有 StreamServer
+    MainActivity.java     状态界面、权限申请、启动服务
+    StreamServer.java     本地 socket 服务、帧协议、控制命令、设置持久化
+    Settings.java         摄像头/分辨率/帧率/码率/镜像/方向（SharedPreferences）
+    CameraEncoder.java    Camera2 → GL → MediaCodec 编码管线
+    GlRenderer.java       把相机画面旋转/镜像后画到编码器输入 Surface
+    DeviceOrientation.java 加速度计判断手机握持方向
   tools/build-debug.sh    无 Gradle 构建脚本
 
 pc/                       电脑端（C++20）
   common/                 协议定义（protocol.h 帧格式、frame_wire.h 帧分发消息）
-  core/                   adb 控制、socket、MF H.264 解码、帧分发（命名管道）、HostEngine
+  core/                   adb 控制、socket、MF H.264 解码、SPS VUI 解析、帧分发（命名管道）、设置、HostEngine
   source/                 MF 虚拟摄像头媒体源 DLL（Activator / MediaSource / MediaStream / FrameClient）
   host/                   控制台宿主 vircam_host.exe
   tray/                   托盘程序 vircam_tray.exe
@@ -115,9 +151,10 @@ run-tray.cmd              一键启动托盘
 ```
 手机                                           电脑
 ┌──────────────────────────┐                 ┌─────────────────────────────────────┐
-│ Camera2 ─▶ MediaCodec    │   USB           │ vircam_tray / vircam_host           │
+│ GL 旋转/镜像 → MediaCodec │   USB           │ vircam_tray / vircam_host           │
 │ (H.264 硬编码)            │ ──────────────▶ │   adb forward tcp:0 localabstract:vircam
 │      │                   │                 │   MF H.264 解码 ──▶ FrameHub         │
+│ 前台服务 (camera 类型)   │                 │
 │ LocalServerSocket        │                 │        (命名管道 \\.\pipe\vircam_frames_v1)
 │ ("vircam")               │                 │                    │                │
 └──────────────────────────┘                 │   vircam_source.dll（运行在 Frame Server 服务里）
@@ -128,6 +165,8 @@ run-tray.cmd              一键启动托盘
 ```
 
 - **传输**：`adb forward` 把手机上的本地 socket 映射为电脑上的回环 TCP 端口，不需要额外驱动。
+- **手机端前台服务**：Android 10 以后只有 `camera` 类型的前台服务才允许在后台使用相机，所以 App 一启动就把推流放进前台服务并常驻一条通知；推流期间持有 WakeLock，熄屏后 CPU 不会休眠。主界面设置成可以在锁屏上显示，电脑通过 adb 拉起它时就等于用户在前台启动了服务。
+- **旋转和镜像**：Camera2 输出的画面始终是传感器方向，所以相机画面先进 SurfaceTexture，再由 OpenGL 按手机的握持方向（加速度计）旋转、按需镜像后画到编码器的输入 Surface。竖握时画面是 9:16，放在 16:9 的画面中间，两边黑边。
 - **虚拟摄像头**：Windows 11 的 `MFCreateVirtualCamera` 允许注册一个用户态媒体源作为摄像头。媒体源 DLL 会被 Frame Server 服务（session 0）加载，所以帧通过命名管道跨会话传递。
 - **DirectShow 兼容**：MF 虚拟摄像头对 DirectShow 程序同样可见，所以浏览器、会议软件无需单独适配。
 - **低延迟**：编码端禁用 B 帧、1 秒 GOP；解码端开启 `MF_LOW_LATENCY`，只缓冲 1 帧。
@@ -140,14 +179,19 @@ run-tray.cmd              一键启动托盘
 | 腾讯会议 | ✅ 用户实测正常 |
 | Media Foundation 读取（探针） | ✅ NV12 1920×1080 @ 30 fps |
 | DirectShow 读取（ffmpeg） | ✅ YUY2 1920×1080 @ 30 fps |
-| 前后摄切换、断线重连 | ✅ 切换实时，重连约 0.4 s |
+| 前后摄切换、断线重连 | ✅ 切换实时，重连约 1–2 s |
+| 手机切到后台 / 熄屏 | ✅ 持续 30 fps 不中断（锁屏状态下实测） |
+| 运行中切换分辨率 | ✅ 正在采集的程序不中断（1080p→720p 实测），新开的程序得到新尺寸 |
+| 竖屏方向、镜像 | ✅ 强制各方向抓帧验证；自动跟随握持方向需真机手持确认 |
+| 重连后记忆设置 | ✅ 摄像头/分辨率/镜像/方向都保持 |
 | 测试设备 | vivo V2352A（Android 16），Windows 11 build 26300 |
 
 ## 已知限制
 
-- **手机 App 必须保持在前台**。切到后台或锁屏会断开（重连后自动恢复，但会回到后置摄像头）。这是下一步要解决的问题。
-- 重连后摄像头回到后置，不记忆上次选择。
-- 目前假设手机横握，暂不支持旋转和镜像。
+- 延迟约 100 ms（传感器曝光 → 电脑解码完成）。其中相机自身的通路约 60 ms、编码约 40 ms，GL 旋转只占 1–2 ms。
+- 帧率上限取决于手机：测试机的前后摄都只支持 30 fps；支持 60 fps的手机可以用 `--video 1920x1080@60`。
+- 手机重启后需要解锁一次，前台服务才能启动（之后锁屏、熄屏都没问题）。
+- 平放的手机无法判断「哪边朝上」，会沿用最后一次判断出的方向（开机后默认按「横屏、顶部朝右」）。需要固定方向时在托盘菜单「画面方向」里指定。
 - 尚未打包为安装包，`adb.exe`、APK 需要手动指定或放在 exe 同目录。
 - 只支持一台手机同时连接（自动选第一台已授权的）。
 
@@ -160,7 +204,11 @@ vcam_probe --enum                       列出 Media Foundation 看到的摄像�
 vcam_probe --grab out.raw 5             从 VirCam 抓 5 帧 NV12 原始数据
 decode_test stream.h264                 测解码器缓冲了多少帧
 ffmpeg -f dshow -i "video=VirCam (Windows 虚拟摄像头)" -frames:v 1 out.png
+vircam_host ... --dump stream.h264      保存原始码流，ffprobe -show_streams stream.h264 看色彩标记
+adb logcat -s VirCam                    手机端日志（每秒一行：fps、码率、延迟、GL 各阶段耗时）
 ```
+
+色彩编码由电脑端从 H.264 码流的 SPS VUI 里读取（全范围 / BT.601 或 BT.709），所以换一台编码行为不同的手机也能正确显示。
 
 媒体源 DLL 的日志在 `C:\ProgramData\VirCam\logs\source-<pid>.log`，排查 Frame Server 侧的问题时看这里。
 
@@ -168,6 +216,6 @@ ffmpeg -f dshow -i "video=VirCam (Windows 虚拟摄像头)" -frames:v 1 out.png
 
 - [x] M0 技术验证：传输、编码、虚拟摄像头可行性
 - [x] M1 可用版本：完整链路、托盘程序、相机与会议软件验收
-- [ ] M2 稳定与体验：前台服务、记忆摄像头选择、分辨率/码率设置、横竖屏
-- [ ] M3 可分发：安装包、ADB 驱动引导、代码签名
+- [x] M2 稳定与体验：前台服务（后台/熄屏不断流）、记忆设置、分辨率/码率/镜像/画面方向、竖屏自动旋转
+- [ ] M3 可分发：安装包、ADB 驱动引导、代码签名、开机自启
 - [ ] M4 扩展：USB 网络共享备选通道等

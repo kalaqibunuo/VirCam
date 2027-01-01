@@ -1,7 +1,9 @@
 #include "core/host_engine.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <memory>
 
 #include <windows.h>
 #include <mfapi.h>
@@ -11,8 +13,8 @@
 #include "common/source_clsid.h"
 #include "core/adb.h"
 #include "core/color_convert.h"
-#include "core/frame_hub.h"
 #include "core/h264_decoder_mf.h"
+#include "core/h264_sps.h"
 
 namespace vircam {
 namespace {
@@ -21,6 +23,8 @@ using Microsoft::WRL::ComPtr;
 
 constexpr const char* kAppPackage = "com.vircam.android";
 constexpr const char* kAppComponent = "com.vircam.android/.MainActivity";
+constexpr DWORD kFirstPacketTimeoutMs = 6000;  // camera start on the phone
+constexpr DWORD kStreamTimeoutMs = 10000;      // no packet for this long: the phone stalled, reconnect
 
 int64_t NowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -50,6 +54,24 @@ bool FindJsonNumber(const std::string& json, const char* key, uint32_t& value) {
     return true;
 }
 
+bool FindJsonBool(const std::string& json, const char* key, bool& value) {
+    const std::string needle = std::string("\"") + key + "\":";
+    size_t position = json.find(needle);
+    if (position == std::string::npos) {
+        return false;
+    }
+    position += needle.size();
+    if (json.compare(position, 4, "true") == 0) {
+        value = true;
+        return true;
+    }
+    if (json.compare(position, 5, "false") == 0) {
+        value = false;
+        return true;
+    }
+    return false;
+}
+
 bool FindJsonString(const std::string& json, const char* key, std::string& value) {
     const std::string needle = std::string("\"") + key + "\":";
     size_t position = json.find(needle);
@@ -72,11 +94,38 @@ bool FindJsonString(const std::string& json, const char* key, std::string& value
     return true;
 }
 
+// Appends the H.264 access units to a file so the stream can be inspected with ffprobe & co.
+class StreamDumper {
+public:
+    explicit StreamDumper(const std::string& path) {
+        if (!path.empty()) {
+            fopen_s(&file_, path.c_str(), "wb");
+        }
+    }
+    ~StreamDumper() {
+        if (file_) {
+            fclose(file_);
+        }
+    }
+    StreamDumper(const StreamDumper&) = delete;
+    StreamDumper& operator=(const StreamDumper&) = delete;
+
+    void Write(const Packet& packet) {
+        if (file_) {
+            fwrite(packet.payload.data(), 1, packet.payload.size(), file_);
+        }
+    }
+
+private:
+    FILE* file_ = nullptr;
+};
+
 } // namespace
 
 HostEngine::HostEngine(HostOptions options, StatusCallback onStatus, PreviewCallback onPreview)
     : options_(std::move(options)), onStatus_(std::move(onStatus)), onPreview_(std::move(onPreview)) {
     status_.state = HostStatus::State::Starting;
+    video_ = options_.video;
 }
 
 HostEngine::~HostEngine() {
@@ -101,6 +150,27 @@ void HostEngine::Reconnect() {
 void HostEngine::SwitchCamera(const std::string& facing) {
     std::lock_guard<std::mutex> lock(mutex_);
     commands_.push_back(std::string("{\"cmd\":\"camera\",\"facing\":\"") + (facing == "front" ? "front" : "back") + "\"}");
+}
+
+void HostEngine::SendControl(const std::string& json) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    commands_.push_back(json);
+}
+
+void HostEngine::ApplySettings(const VideoSettings& settings) {
+    SaveSettings(settings);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        video_ = settings;
+        commands_.push_back(SettingsCommand(settings));
+    }
+    // Consumers that open the camera before the phone has switched get the new format right away.
+    hub_.SetFormat(settings.width, settings.height, settings.fps, options_.colorFlags);
+}
+
+VideoSettings HostEngine::Settings() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return video_;
 }
 
 HostStatus HostEngine::Status() const {
@@ -128,8 +198,11 @@ void HostEngine::Run() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
     MFStartup(MF_VERSION);
 
-    FrameHub hub;
-    if (!hub.Start()) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        hub_.SetFormat(video_.width, video_.height, video_.fps, options_.colorFlags);
+    }
+    if (!hub_.Start()) {
         UpdateStatus([](HostStatus& s) {
             s.state = HostStatus::State::Error;
             s.detail = "cannot start the frame hub";
@@ -158,6 +231,8 @@ void HostEngine::Run() {
     adb.Run({"start-server"});
 
     H264Decoder decoder;
+    std::string forwardedSerial; // the device the current adb forward belongs to
+    int forwardedPort = -1;
     while (!ShouldStop()) {
         std::string serial;
         std::string model;
@@ -175,6 +250,7 @@ void HostEngine::Run() {
                 s.mbps = 0;
                 s.latencyMs = -1;
             });
+            forwardedSerial.clear(); // adb drops the forwards with the device
             Sleep(500);
             continue;
         }
@@ -191,27 +267,53 @@ void HostEngine::Run() {
             adb.Install(serial, options_.apkPath);
         }
         adb.Run({"-s", serial, "shell", "pm", "grant", kAppPackage, "android.permission.CAMERA"});
-        // adb accepts the TCP side of a forward even when nothing listens on the phone, so make sure
-        // the app is in the foreground before connecting (its camera only runs while it is).
+        // So the service's notification is visible from the very first run (Android 13+; harmless before).
+        adb.Run({"-s", serial, "shell", "pm", "grant", kAppPackage, "android.permission.POST_NOTIFICATIONS"});
+        // adb accepts the TCP side of a forward even when nothing listens on the phone. Launching the
+        // activity brings the service up (and, on a locked phone, is what makes the start legal);
+        // the connection attempt below then waits for the app to answer.
         adb.StartApp(serial, kAppComponent);
 
-        const int port = adb.Forward(serial, protocol::kSocketName);
-        if (port < 0) {
+        if (forwardedSerial != serial || forwardedPort < 0) {
+            forwardedPort = adb.Forward(serial, protocol::kSocketName);
+            forwardedSerial = forwardedPort < 0 ? std::string() : serial;
+        }
+        if (forwardedPort < 0) {
             UpdateStatus([](HostStatus& s) { s.detail = "adb forward failed"; });
             Sleep(1000);
             continue;
         }
 
-        Socket socket;
-        if (!socket.Connect("127.0.0.1", static_cast<uint16_t>(port))) {
-            UpdateStatus([](HostStatus& s) { s.detail = "cannot connect to the forwarded port"; });
+        // The app may still be starting: connect until it actually answers. adb accepts the TCP
+        // side immediately and closes it again when nothing listens, so a connection only counts
+        // once a packet has arrived.
+        std::unique_ptr<PacketConnection> connection;
+        Packet first;
+        for (int attempt = 0; attempt < 15 && !ShouldStop(); ++attempt) {
+            Socket socket;
+            if (!socket.Connect("127.0.0.1", static_cast<uint16_t>(forwardedPort))) {
+                Sleep(300);
+                continue;
+            }
+            socket.SetReceiveTimeout(kFirstPacketTimeoutMs);
+            auto candidate = std::make_unique<PacketConnection>(std::move(socket));
+            if (candidate->Read(first)) {
+                candidate->SetReceiveTimeout(kStreamTimeoutMs);
+                connection = std::move(candidate);
+                break;
+            }
+            Sleep(300);
+        }
+        if (!connection) {
+            UpdateStatus([&](HostStatus& s) { s.detail = "the phone app did not answer (is VirCam installed and the phone unlocked once?)"; });
+            forwardedSerial.clear(); // make a fresh forward next time; the old one may be stale
             Sleep(1000);
             continue;
         }
-        PacketConnection connection(std::move(socket));
+
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            activeConnection_ = &connection;
+            activeConnection_ = connection.get();
         }
         UpdateStatus([&](HostStatus& s) {
             s.state = HostStatus::State::Connecting;
@@ -220,14 +322,13 @@ void HostEngine::Run() {
             s.mbps = 0;
             s.latencyMs = -1;
         });
-
-        StreamLoop(connection, decoder, hub);
+        StreamLoop(*connection, decoder, std::move(first));
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
             activeConnection_ = nullptr;
         }
-        connection.Close();
+        connection->Close();
         decoder.Close();
         Sleep(300);
     }
@@ -236,7 +337,7 @@ void HostEngine::Run() {
         camera->Remove();
         camera.Reset();
     }
-    hub.Stop();
+    hub_.Stop();
     MFShutdown();
     CoUninitialize();
     UpdateStatus([](HostStatus& s) {
@@ -247,8 +348,9 @@ void HostEngine::Run() {
     });
 }
 
-void HostEngine::StreamLoop(PacketConnection& connection, H264Decoder& decoder, FrameHub& hub) {
+void HostEngine::StreamLoop(PacketConnection& connection, H264Decoder& decoder, Packet first) {
     Packet packet;
+    bool haveFirst = true;
     uint32_t frames = 0;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -261,23 +363,36 @@ void HostEngine::StreamLoop(PacketConnection& connection, H264Decoder& decoder, 
     uint32_t expectedWidth = 0; // from the phone's hello
     uint32_t expectedHeight = 0;
     uint32_t expectedFps = 0;
+    uint32_t helloColorFlags = options_.colorFlags; // what the phone says it encodes (hello)
+    uint32_t colorFlags = options_.colorFlags;      // what the bitstream says, else the hello
     bool decoderOpen = false;
     int64_t reportAt = NowUs();
     int64_t pingAt = NowUs();
     std::vector<uint8_t> bgra;
-
-    // Ask for an IDR frame right away so the picture appears without waiting for the next GOP.
-    const char* keyframe = "{\"cmd\":\"keyframe\"}";
-    connection.Write(protocol::PacketType::Control, keyframe, static_cast<uint32_t>(strlen(keyframe)));
+    StreamDumper dumper(options_.dumpPath);
 
     while (!ShouldStop()) {
-        if (!connection.Read(packet)) {
-            return;
+        if (haveFirst) {
+            packet = std::move(first);
+            haveFirst = false;
+        } else if (!connection.Read(packet)) {
+            return; // the phone went away, the stream stalled or the peer sent garbage
         }
         const int64_t now = NowUs();
         switch (packet.type) {
         case protocol::PacketType::VideoConfig:
         case protocol::PacketType::VideoFrame: {
+            dumper.Write(packet);
+            if (packet.type == protocol::PacketType::VideoConfig) {
+                // The parameter sets are the authority on colour coding; the phone's own report is
+                // only consulted when the stream carries no VUI.
+                SpsColorInfo sps = ParseSpsColorInfo(packet.payload.data(), packet.payload.size());
+                uint32_t flags = ColorFlagsFromSps(sps, helloColorFlags);
+                if (sps.valid && flags != colorFlags) {
+                    colorFlags = flags;
+                    hub_.SetFormat(expectedWidth, expectedHeight, expectedFps, colorFlags);
+                }
+            }
             if (haveClockOffset && packet.type == protocol::PacketType::VideoFrame) {
                 wireLatencyUs = now - (packet.timestampUs - static_cast<int64_t>(clockOffsetUs));
             }
@@ -309,18 +424,18 @@ void HostEngine::StreamLoop(PacketConnection& connection, H264Decoder& decoder, 
                 if (previewEnabled_ && onPreview_) {
                     bgra.resize(static_cast<size_t>(image.width) * image.height * 4);
                     Nv12ToBgra(image.nv12.data(), static_cast<int>(image.width), static_cast<int>(image.width),
-                               static_cast<int>(image.height), bgra.data(), static_cast<int>(image.width) * 4,
-                               options_.colorFlags);
+                               static_cast<int>(image.height), bgra.data(), static_cast<int>(image.width) * 4, colorFlags);
                     onPreview_(bgra.data(), static_cast<int>(image.width), static_cast<int>(image.height));
                 }
                 HubFrame frame;
                 frame.header.width = image.width;
                 frame.header.height = image.height;
-                frame.header.colorFlags = options_.colorFlags;
+                frame.header.colorFlags = colorFlags;
                 frame.header.timestamp100ns = MFGetSystemTime();
-                frame.header.duration100ns = 333333;
+                frame.fps = expectedFps ? expectedFps : 30;
+                frame.header.duration100ns = 10'000'000 / frame.fps;
                 frame.nv12 = std::move(image.nv12);
-                hub.Publish(std::move(frame));
+                hub_.Publish(std::move(frame));
                 frames++;
                 width = image.width;
                 height = image.height;
@@ -340,19 +455,44 @@ void HostEngine::StreamLoop(PacketConnection& connection, H264Decoder& decoder, 
                 FindJsonNumber(text, "width", expectedWidth);
                 FindJsonNumber(text, "height", expectedHeight);
                 FindJsonNumber(text, "fps", expectedFps);
+                // The phone reports how it asked its encoder to code colour; the SPS VUI overrides it.
+                FindJsonNumber(text, "colorFlags", helloColorFlags);
+                colorFlags = helloColorFlags;
                 std::string encoder;
                 std::string facing;
+                bool mirror = false;
+                uint32_t orientation = 0xFFFFFFFFu;
+                uint32_t bitrateKbps = 0;
+                bool bitrateReported = false;
                 FindJsonString(text, "encoder", encoder);
                 FindJsonString(text, "facing", facing);
+                FindJsonBool(text, "mirror", mirror);
+                FindJsonNumber(text, "orientation", orientation);
+                bitrateReported = FindJsonNumber(text, "bitrateKbps", bitrateKbps);
+                // Both sides remember the settings; only when they disagree does the PC's choice
+                // need to go out (the phone then restarts its encoder).
+                bool differs = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const int reportedOrientation = orientation == 0xFFFFFFFFu ? -1 : static_cast<int>(orientation);
+                    differs = video_.width != expectedWidth || video_.height != expectedHeight || video_.fps != expectedFps
+                            || video_.mirror != mirror || video_.orientation != reportedOrientation
+                            || (bitrateReported && video_.bitrateKbps != bitrateKbps);
+                    if (differs) {
+                        commands_.push_back(SettingsCommand(video_));
+                    }
+                }
                 if (expectedWidth != previousWidth || expectedHeight != previousHeight) {
                     if (decoderOpen) {
                         decoder.Close(); // the camera changed its picture size
                         decoderOpen = false;
                     }
+                    hub_.SetFormat(expectedWidth, expectedHeight, expectedFps, colorFlags);
                 }
                 UpdateStatus([&](HostStatus& s) {
                     s.encoder = encoder;
                     s.facing = facing;
+                    s.mirror = mirror;
                     s.width = expectedWidth;
                     s.height = expectedHeight;
                 });
@@ -389,7 +529,7 @@ void HostEngine::StreamLoop(PacketConnection& connection, H264Decoder& decoder, 
             pingAt = now;
         }
         if (now - reportAt >= 1000000) {
-            const uint32_t consumers = hub.ActiveCount();
+            const uint32_t consumers = hub_.ActiveCount();
             const int64_t latencyUs = lastLatencyUs >= 0 ? lastLatencyUs : wireLatencyUs;
             UpdateStatus([&](HostStatus& s) {
                 s.state = HostStatus::State::Streaming;

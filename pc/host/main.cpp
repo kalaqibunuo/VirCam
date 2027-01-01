@@ -2,9 +2,16 @@
 // parses command-line options and prints the engine's status as log lines.
 //
 //   vircam_host [--adb <adb.exe>] [--apk <vircam.apk>] [--serve <stopfile>] [--no-camera] [--color <flags>]
+//               [--video <WxH[@fps]>] [--bitrate <kbps>] [--mirror] [--orientation <auto|0|90|180|270>]
+//               [--dump <file.h264>]
+// Picture settings default to the saved ones (HKCU\Software\VirCam); the options above override and re-save them.
 #include <cstdio>
+#include <iostream>
 #include <cstdlib>
 #include <string>
+#include <thread>
+
+#include "core/settings.h"
 
 #include "common/log.h"
 #include "core/host_engine.h"
@@ -59,6 +66,28 @@ int main(int argc, char** argv) {
         } else if (argument == "--color" && !value.empty()) {
             options.colorFlags = static_cast<uint32_t>(strtoul(value.c_str(), nullptr, 0));
             ++i;
+        } else if (argument == "--video" && !value.empty()) {
+            if (!ParseVideoSize(value, options.video)) {
+                fprintf(stderr, "vircam_host: --video expects <width>x<height>[@fps], e.g. 1280x720\n");
+                return 1;
+            }
+            ++i;
+        } else if (argument == "--bitrate" && !value.empty()) {
+            options.video.bitrateKbps = static_cast<uint32_t>(strtoul(value.c_str(), nullptr, 10));
+            ++i;
+        } else if (argument == "--mirror") {
+            options.video.mirror = true;
+        } else if (argument == "--orientation" && !value.empty()) {
+            options.video.orientation = value == "auto" ? -1 : static_cast<int>(strtol(value.c_str(), nullptr, 10));
+            if (options.video.orientation != -1 && (options.video.orientation < 0 || options.video.orientation > 270
+                    || options.video.orientation % 90 != 0)) {
+                fprintf(stderr, "vircam_host: --orientation expects auto, 0, 90, 180 or 270\n");
+                return 1;
+            }
+            ++i;
+        } else if (argument == "--dump" && !value.empty()) {
+            options.dumpPath = value;
+            ++i;
         } else {
             fprintf(stderr,
                     "usage: vircam_host [--adb <adb.exe>] [--apk <vircam.apk>] [--install] [--serve <stopfile>] "
@@ -67,12 +96,13 @@ int main(int argc, char** argv) {
         }
     }
     options.adbPath = ExpandEnv(options.adbPath);
+    SaveSettings(options.video);
 
     std::string lastLine;
     HostEngine engine(options, [&](const HostStatus& s) {
         char line[512];
         if (s.state == HostStatus::State::Streaming) {
-            const std::string facing = s.facing.empty() ? std::string() : " | " + s.facing;
+            const std::string facing = s.facing.empty() ? std::string() : " | " + s.facing + (s.mirror ? " mirrored" : "");
             snprintf(line, sizeof(line),
                      "streaming: %u fps, %.2f Mbps, %ux%u, consumers %u, capture->PC %d ms%s%s%s%s%s", s.fps, s.mbps,
                      s.width, s.height, s.consumers, s.latencyMs, s.device.empty() ? "" : " | ", s.device.c_str(),
@@ -88,6 +118,18 @@ int main(int argc, char** argv) {
             }
         }
     });
+
+    // Lines typed on stdin are forwarded to the phone as control messages, e.g.
+    //   {"cmd":"camera","facing":"front"}   or   {"cmd":"settings","width":1280,"height":720}
+    std::thread console([&engine] {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty()) {
+                engine.SendControl(line);
+            }
+        }
+    });
+    console.detach();
 
     Log("VirCam host starting");
     engine.Run();

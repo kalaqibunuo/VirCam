@@ -16,6 +16,8 @@ add_library(vircam_core STATIC
     core/h264_decoder_mf.cpp
     core/frame_hub.cpp
     core/host_engine.cpp
+    core/settings.cpp
+    core/h264_sps.cpp
     core/color_convert.cpp)
 target_compile_definitions(vircam_core PRIVATE ${VIRCAM_DEFS})
 target_include_directories(vircam_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

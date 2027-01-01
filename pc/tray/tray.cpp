@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,7 +29,24 @@ constexpr UINT kMenuTogglePreview = 101;
 constexpr UINT kMenuSwitchCamera = 102;
 constexpr UINT kMenuReconnect = 103;
 constexpr UINT kMenuExit = 104;
+constexpr UINT kMenuMirror = 105;
+constexpr UINT kMenuResolutionFirst = 110;   // 110 + index into kResolutions
+constexpr UINT kMenuBitrateFirst = 120;      // 120 + index into kBitrates
+constexpr UINT kMenuOrientationFirst = 130;  // 130 + index into kOrientations
 constexpr UINT kIconId = 101;
+
+struct Resolution { const wchar_t* label; uint32_t width; uint32_t height; };
+const Resolution kResolutions[] = {
+    {L"1920 × 1080", 1920, 1080}, {L"1440 × 1080（4:3）", 1440, 1080}, {L"1280 × 720", 1280, 720}, {L"640 × 480（4:3）", 640, 480},
+};
+struct Bitrate { const wchar_t* label; uint32_t kbps; };
+const Bitrate kBitrates[] = {
+    {L"自动", 0}, {L"4 Mbps", 4000}, {L"8 Mbps", 8000}, {L"16 Mbps", 16000},
+};
+struct Orientation { const wchar_t* label; int degrees; };
+const Orientation kOrientations[] = {
+    {L"自动（跟随手机方向）", -1}, {L"竖屏正向", 0}, {L"横屏（顶部朝右）", 90}, {L"竖屏倒置", 180}, {L"横屏（顶部朝左）", 270},
+};
 
 HINSTANCE g_instance = nullptr;
 HWND g_mainWindow = nullptr;
@@ -79,7 +97,8 @@ std::wstring BuildTooltip(const HostStatus& s) {
         break;
     case HostStatus::State::Streaming: {
         wchar_t buffer[96];
-        swprintf(buffer, 96, L" — %u×%u · %u fps%s", s.width, s.height, s.fps, s.consumers > 0 ? L" · 使用中" : L"");
+        swprintf(buffer, 96, L" — %u×%u · %u fps%s%s", s.width, s.height, s.fps, s.mirror ? L" · 镜像" : L"",
+                 s.consumers > 0 ? L" · 使用中" : L"");
         text += buffer;
         break;
     }
@@ -242,13 +261,80 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 
 // ---- tray menu and the hidden host window -------------------------------------------------------
 
+template <size_t N>
+void AppendChoices(HMENU parent, const wchar_t* title, UINT firstId, const wchar_t* const (&labels)[N], int current) {
+    HMENU submenu = CreatePopupMenu();
+    for (size_t i = 0; i < N; ++i) {
+        AppendMenuW(submenu, MF_STRING | (static_cast<int>(i) == current ? MF_CHECKED : 0), firstId + static_cast<UINT>(i),
+                    labels[i]);
+    }
+    AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(submenu), title);
+}
+
+// Applies a change to one picture setting chosen from the submenus; false when the id is not one of them.
+bool ApplyMenuChoice(UINT id) {
+    VideoSettings settings = g_engine ? g_engine->Settings() : LoadSettings();
+    if (id >= kMenuResolutionFirst && id < kMenuResolutionFirst + std::size(kResolutions)) {
+        settings.width = kResolutions[id - kMenuResolutionFirst].width;
+        settings.height = kResolutions[id - kMenuResolutionFirst].height;
+    } else if (id >= kMenuBitrateFirst && id < kMenuBitrateFirst + std::size(kBitrates)) {
+        settings.bitrateKbps = kBitrates[id - kMenuBitrateFirst].kbps;
+    } else if (id >= kMenuOrientationFirst && id < kMenuOrientationFirst + std::size(kOrientations)) {
+        settings.orientation = kOrientations[id - kMenuOrientationFirst].degrees;
+    } else {
+        return false;
+    }
+    if (g_engine) {
+        g_engine->ApplySettings(settings);
+    }
+    return true;
+}
+
 void ShowTrayMenu() {
     const HostStatus status = CurrentStatus();
+    const VideoSettings settings = g_engine ? g_engine->Settings() : LoadSettings();
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING | (g_previewVisible ? MF_CHECKED : 0), kMenuTogglePreview, L"显示预览");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuSwitchCamera,
                 status.facing == "front" ? L"切换到后置摄像头" : L"切换到前置摄像头");
+    AppendMenuW(menu, MF_STRING | (settings.mirror ? MF_CHECKED : 0), kMenuMirror, L"镜像画面");
+
+    int resolution = -1;
+    for (size_t i = 0; i < std::size(kResolutions); ++i) {
+        if (kResolutions[i].width == settings.width && kResolutions[i].height == settings.height) {
+            resolution = static_cast<int>(i);
+        }
+    }
+    int bitrate = -1;
+    for (size_t i = 0; i < std::size(kBitrates); ++i) {
+        if (kBitrates[i].kbps == settings.bitrateKbps) {
+            bitrate = static_cast<int>(i);
+        }
+    }
+    int orientation = -1;
+    for (size_t i = 0; i < std::size(kOrientations); ++i) {
+        if (kOrientations[i].degrees == settings.orientation) {
+            orientation = static_cast<int>(i);
+        }
+    }
+    const wchar_t* resolutionLabels[std::size(kResolutions)];
+    for (size_t i = 0; i < std::size(kResolutions); ++i) {
+        resolutionLabels[i] = kResolutions[i].label;
+    }
+    const wchar_t* bitrateLabels[std::size(kBitrates)];
+    for (size_t i = 0; i < std::size(kBitrates); ++i) {
+        bitrateLabels[i] = kBitrates[i].label;
+    }
+    const wchar_t* orientationLabels[std::size(kOrientations)];
+    for (size_t i = 0; i < std::size(kOrientations); ++i) {
+        orientationLabels[i] = kOrientations[i].label;
+    }
+    AppendChoices(menu, L"分辨率", kMenuResolutionFirst, resolutionLabels, resolution);
+    AppendChoices(menu, L"码率", kMenuBitrateFirst, bitrateLabels, bitrate);
+    AppendChoices(menu, L"画面方向", kMenuOrientationFirst, orientationLabels, orientation);
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuReconnect, L"重新连接手机");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
@@ -276,6 +362,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         return 0;
     case WM_COMMAND:
+        if (ApplyMenuChoice(LOWORD(wParam))) {
+            return 0;
+        }
         switch (LOWORD(wParam)) {
         case kMenuTogglePreview:
             TogglePreview();
@@ -287,6 +376,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
             }
             return 0;
         }
+        case kMenuMirror:
+            if (g_engine) {
+                VideoSettings settings = g_engine->Settings();
+                settings.mirror = !settings.mirror;
+                g_engine->ApplySettings(settings);
+            }
+            return 0;
         case kMenuReconnect:
             if (g_engine) {
                 g_engine->Reconnect();
@@ -370,6 +466,7 @@ std::string Narrow(const std::wstring& text) {
 
 HostOptions DefaultOptions() {
     HostOptions options;
+    options.video = LoadSettings();
     const std::wstring directory = ExeDirectory();
     const std::wstring localAdb = directory + L"\\adb.exe";
     if (FileExistsW(localAdb)) {

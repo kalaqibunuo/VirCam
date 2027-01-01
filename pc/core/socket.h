@@ -25,9 +25,11 @@ public:
     void Close();
     bool IsValid() const { return handle_ != INVALID_SOCKET; }
 
-    // Both block until done; false when the connection broke.
+    // Both block until done; false when the connection broke or the receive timeout elapsed.
     bool ReceiveAll(void* data, size_t size);
     bool SendAll(const void* data, size_t size);
+    // 0 = wait forever.
+    void SetReceiveTimeout(DWORD milliseconds);
 
 private:
     SOCKET handle_ = INVALID_SOCKET;
@@ -47,6 +49,7 @@ public:
     explicit PacketConnection(Socket&& socket) : socket_(std::move(socket)) {}
     bool IsValid() const { return socket_.IsValid(); }
     void Close() { socket_.Close(); }
+    void SetReceiveTimeout(DWORD milliseconds) { socket_.SetReceiveTimeout(milliseconds); }
 
     // Blocking; false when the connection broke or the peer sent garbage.
     bool Read(Packet& packet);

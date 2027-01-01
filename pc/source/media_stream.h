@@ -51,7 +51,7 @@ public:
     // Called with true when a consumer starts reading the stream and false when it stops.
     void SetActivityCallback(std::function<void(bool)> callback) { onActive_ = std::move(callback); }
 
-    // Called on the FrameClient thread for every frame of the advertised size.
+    // Called on the FrameClient thread for every frame; frames of another size are scaled to the advertised one.
     void OnFrame(const frame_wire::Frame& header, const uint8_t* nv12);
     void Shutdown();
 
@@ -76,6 +76,8 @@ private:
     MF_STREAM_STATE state_ = MF_STREAM_STATE_STOPPED;
     GUID subtype_ = MFVideoFormat_NV12; // what the consumer selected (NV12 or RGB32)
     frame_wire::Info format_{};         // what the host advertises
+    std::vector<uint8_t> scratch_;      // receiving buffer for frames that need scaling
+    bool formatMismatchLogged_ = false;
     DWORD index_ = 0;
     std::function<void(bool)> onActive_;
 };

@@ -24,7 +24,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * <p>Wire format (little-endian), shared with {@code pc/common/protocol.h}: every packet is
  * {@code u32 magic 'VCV1' | u32 payload length | i64 timestamp (microseconds) | u8 type | u8 flags | u16 reserved}
- * followed by the payload. The PC sends Ping and control (JSON) packets back on the same connection.
+ * followed by the payload. The PC sends Ping and control (JSON) packets back on the same connection:
+ * {@code keyframe}, {@code camera {facing}} and {@code settings {facing, width, height, fps, bitrateKbps, mirror}}.
  */
 final class StreamServer implements Runnable {
     static final int MAGIC = 0x56435631;
@@ -36,29 +37,36 @@ final class StreamServer implements Runnable {
     static final byte TYPE_PING = 3;
     static final byte TYPE_PONG = 4;
     static final int FLAG_KEYFRAME = 1;
+    /** Stream colour coding reported in the hello; same values as frame_wire::kColorFullRange / kColorBt709. */
+    static final int COLOR_FULL_RANGE = 1;
+    static final int COLOR_BT709 = 2;
     static final String DEFAULT_SOCKET_NAME = "vircam";
 
     interface Listener {
         void onStatus(String status);
+
+        /** A PC client connected or went away (called on the server thread). */
+        default void onClient(boolean connected) {
+        }
     }
 
     private static final String TAG = "VirCam";
 
     private final Context context;
     private final String socketName;
-    private final int initialFacing;
     private final Listener listener;
 
+    private volatile Settings settings;
     private LocalServerSocket serverSocket;
     private volatile CameraEncoder encoder;
     private volatile boolean stopped;
     private Thread thread;
 
-    StreamServer(Context context, String socketName, int facing, Listener listener) {
+    StreamServer(Context context, String socketName, Listener listener) {
         this.context = context;
         this.socketName = socketName;
-        this.initialFacing = facing;
         this.listener = listener;
+        settings = Settings.load(context);
     }
 
     void start() {
@@ -82,6 +90,35 @@ final class StreamServer implements Runnable {
         }
     }
 
+    Settings getSettings() {
+        return settings;
+    }
+
+    /** Applies new settings (from the PC or the phone's own UI), remembers them and restarts the stream if needed. */
+    void applySettings(Settings next) {
+        settings = next;
+        next.save(context);
+        CameraEncoder current = encoder;
+        if (current != null) {
+            current.apply(next);
+        }
+        Log.i(TAG, "settings: " + next.facingName() + " " + next.width + "x" + next.height + " @" + next.fps
+                + (next.bitrateKbps > 0 ? " " + next.bitrateKbps + " kbps" : "") + (next.mirror ? " mirrored" : ""));
+    }
+
+    void switchCamera() {
+        applySettings(settings.withFacing(settings.isFront()
+                ? android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
+                : android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT));
+    }
+
+    void requestKeyframe() {
+        CameraEncoder current = encoder;
+        if (current != null) {
+            current.requestKeyframe();
+        }
+    }
+
     @Override
     public void run() {
         try {
@@ -99,12 +136,14 @@ final class StreamServer implements Runnable {
             } catch (IOException e) {
                 break; // closed by stop(), or a transient accept failure
             }
+            listener.onClient(true);
             try {
                 serve(client);
             } catch (Exception e) {
                 Log.i(TAG, "session ended: " + e);
             } finally {
                 closeQuietly(client);
+                listener.onClient(false);
                 listener.onStatus("client disconnected (listening on localabstract:" + socketName + ")");
             }
         }
@@ -128,17 +167,19 @@ final class StreamServer implements Runnable {
         reader.setDaemon(true);
         reader.start();
 
-        int facing = initialFacing;
         try {
             while (!stopped && !clientClosed.get()) {
-                CameraEncoder current = new CameraEncoder(context, facing, sink, listener);
+                // Settings may change while the encoder runs; a camera switch or encoder restart ends
+                // this encoder and the loop starts a new one with the current values.
+                CameraEncoder current = new CameraEncoder(context, settings, sink, listener);
                 encoder = current;
-                current.streamUntil(() -> stopped || clientClosed.get() || current.isSwitchRequested());
-                facing = current.getFacing(); // may have changed on request
-                if (!current.isSwitchRequested()) {
+                current.streamUntil(() -> stopped || clientClosed.get() || current.isSwitchRequested()
+                        || current.isRestartRequested());
+                if (!current.isSwitchRequested() && !current.isRestartRequested()) {
                     break;
                 }
-                listener.onStatus("switching to the " + (facing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK ? "back" : "front") + " camera");
+                listener.onStatus("restarting the stream: " + settings.facingName() + " " + settings.width + "x"
+                        + settings.height + " @" + settings.fps);
             }
         } finally {
             encoder = null;
@@ -172,8 +213,8 @@ final class StreamServer implements Runnable {
                 case TYPE_CONTROL:
                     try {
                         handleControl(new JSONObject(new String(payload, StandardCharsets.UTF_8)));
-                    } catch (JSONException ignored) {
-                        Log.i(TAG, "malformed control message");
+                    } catch (JSONException e) {
+                        Log.i(TAG, "malformed control message: " + e);
                     }
                     break;
                 default:
@@ -182,20 +223,17 @@ final class StreamServer implements Runnable {
         }
     }
 
-    private void handleControl(JSONObject command) {
+    private void handleControl(JSONObject command) throws JSONException {
         String cmd = command.optString("cmd");
-        CameraEncoder current = encoder;
         if ("keyframe".equals(cmd)) {
-            if (current != null) {
-                current.requestKeyframe();
-            }
+            requestKeyframe();
         } else if ("camera".equals(cmd)) {
-            int facing = "front".equals(command.optString("facing"))
+            boolean front = "front".equals(command.optString("facing"));
+            applySettings(settings.withFacing(front
                     ? android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
-                    : android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK;
-            if (current != null) {
-                current.requestSwitch(facing);
-            }
+                    : android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK));
+        } else if ("settings".equals(cmd)) {
+            applySettings(Settings.parse(command, settings));
         } else {
             Log.i(TAG, "unknown command: " + command);
         }

@@ -70,6 +70,13 @@ void Socket::Close() {
     }
 }
 
+void Socket::SetReceiveTimeout(DWORD milliseconds) {
+    if (handle_ != INVALID_SOCKET) {
+        DWORD timeout = milliseconds;
+        setsockopt(handle_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    }
+}
+
 bool Socket::ReceiveAll(void* data, size_t size) {
     auto* bytes = static_cast<uint8_t*>(data);
     while (size > 0) {

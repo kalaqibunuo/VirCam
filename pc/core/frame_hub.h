@@ -16,6 +16,7 @@ namespace vircam {
 
 struct HubFrame {
     frame_wire::Frame header{};
+    uint32_t fps = 30;   // stream rate the host negotiated with the phone
     std::vector<uint8_t> nv12;
 };
 
@@ -34,6 +35,9 @@ public:
     bool Start(const std::wstring& pipeName = DefaultPipeName());
     void Stop();
     void Publish(HubFrame&& frame);
+
+    // What readers are told before the first frame arrives (the format the host asked the phone for).
+    void SetFormat(uint32_t width, uint32_t height, uint32_t fps, uint32_t colorFlags = 0);
 
     uint32_t ClientCount() const;
     uint32_t ActiveCount() const; // readers whose stream is running, i.e. a consumer is capturing
@@ -59,6 +63,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable signal_;
     std::shared_ptr<const HubFrame> latest_;
+    frame_wire::Info configured_{};
     uint64_t version_ = 0;
     std::vector<std::unique_ptr<Client>> clients_;
     uint64_t nextClientId_ = 1;

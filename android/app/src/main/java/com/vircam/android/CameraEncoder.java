@@ -23,6 +23,7 @@ import android.util.Range;
 import android.util.Size;
 import android.view.Surface;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.Closeable;
@@ -36,17 +37,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 /**
- * Streams one camera as framed H.264 packets: camera surface -> hardware encoder -> {@link StreamServer.PacketSink}.
+ * Streams one camera as framed H.264 packets:
+ * camera -> GL renderer (rotation / mirroring) -> hardware encoder -> {@link StreamServer.PacketSink}.
  */
 final class CameraEncoder implements Closeable {
-    /** Preferred sizes, most preferred first. */
-    private static final Size[] PREFERRED_SIZES = {
-            new Size(1920, 1080), new Size(1280, 720), new Size(640, 480),
-    };
-    private static final int FPS = 30;
     private static final String MIME_AVC = MediaFormat.MIMETYPE_VIDEO_AVC;
 
     private final Context context;
+    private final Settings settings;
     private final StreamServer.PacketSink sink;
     private final StreamServer.Listener listener;
 
@@ -57,19 +55,26 @@ final class CameraEncoder implements Closeable {
     private MediaCodec codec;
     private Surface inputSurface;
     private Thread drainThread;
+    private volatile GlRenderer renderer;
+    private DeviceOrientation orientation;
+    private int sensorOrientation;
 
-    private volatile int facing;
     private volatile boolean switchRequested;
+    private volatile boolean restartRequested;
     private volatile boolean closed;
     private volatile boolean clientGone;
+    private volatile boolean helloSent;
+    private int actualWidth;
+    private int actualHeight;
+    private int actualFps;
     private long encodedFrames;
     private long encodedBytes;
     private long latencySumUs;
     private long timedFrames;
 
-    CameraEncoder(Context context, int facing, StreamServer.PacketSink sink, StreamServer.Listener listener) {
+    CameraEncoder(Context context, Settings settings, StreamServer.PacketSink sink, StreamServer.Listener listener) {
         this.context = context;
-        this.facing = facing;
+        this.settings = settings;
         this.sink = sink;
         this.listener = listener;
     }
@@ -82,25 +87,43 @@ final class CameraEncoder implements Closeable {
 
         try {
             CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
-            String cameraId = findCamera(manager, facing);
+            String cameraId = findCamera(manager, settings.facing);
             CameraCharacteristics characteristics = manager.getCameraCharacteristics(cameraId);
-            Size size = chooseSize(characteristics);
-            Range<Integer> fpsRange = chooseFpsRange(characteristics);
+            Integer orientationDegrees = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            sensorOrientation = orientationDegrees == null ? 0 : orientationDegrees;
+            Size size = chooseSize(characteristics, settings.width, settings.height);
+            Range<Integer> fpsRange = chooseFpsRange(characteristics, settings.fps);
 
-            startEncoder(size);
-            startCamera(manager, cameraId, fpsRange);
+            startEncoder(size, fpsRange.getUpper(), settings.bitrateKbps);
+            actualWidth = size.getWidth();
+            actualHeight = size.getHeight();
+            actualFps = fpsRange.getUpper();
 
-            listener.onStatus(String.format(Locale.US, "streaming %s %dx%d @%d fps via %s",
-                    facing == CameraCharacteristics.LENS_FACING_BACK ? "back" : "front",
-                    size.getWidth(), size.getHeight(), fpsRange.getUpper(), codec.getName()));
-            sink.writeText(StreamServer.TYPE_CONTROL, new JSONObject()
-                    .put("event", "hello")
-                    .put("width", size.getWidth())
-                    .put("height", size.getHeight())
-                    .put("fps", fpsRange.getUpper())
-                    .put("encoder", codec.getName())
-                    .put("facing", facing == CameraCharacteristics.LENS_FACING_BACK ? "back" : "front")
-                    .toString());
+            // Rotation needs a GL step in between; without it the camera feeds the encoder directly.
+            Surface target = inputSurface;
+            GlRenderer gl = new GlRenderer();
+            boolean glReady;
+            try {
+                glReady = gl.start(inputSurface, size.getWidth(), size.getHeight());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                glReady = false;
+            }
+            if (glReady) {
+                renderer = gl;
+                gl.setMirror(settings.mirror);
+                target = gl.getInputSurface();
+                orientation = new DeviceOrientation(context, handler, this::applyDeviceDegrees);
+                orientation.start();
+                orientation.force(settings.orientation);
+            }
+
+            startCamera(manager, cameraId, fpsRange, target);
+
+            listener.onStatus(String.format(Locale.US, "streaming %s %dx%d @%d fps via %s%s",
+                    settings.isFront() ? "front" : "back", size.getWidth(), size.getHeight(), fpsRange.getUpper(),
+                    codec.getName(), renderer == null ? " (no rotation: GL unavailable)" : ""));
+            // The hello goes out from the drain thread once the encoder has announced its output format.
 
             while (!done.getAsBoolean() && !closed && !clientGone) {
                 Thread.sleep(50);
@@ -110,12 +133,35 @@ final class CameraEncoder implements Closeable {
         }
     }
 
-    int getFacing() {
-        return facing;
+    /**
+     * Applies new settings: a different camera or encoder configuration ends this stream (the server
+     * restarts it), mirroring alone is applied to the next frame.
+     */
+    void apply(Settings next) {
+        if (closed) {
+            return;
+        }
+        if (next.facing != settings.facing) {
+            switchRequested = true;
+        } else if (!next.sameVideo(settings)) {
+            restartRequested = true;
+        }
+        GlRenderer gl = renderer;
+        if (gl != null) {
+            gl.setMirror(next.mirror);
+        }
+        DeviceOrientation tracker = orientation;
+        if (tracker != null && next.orientation != settings.orientation) {
+            tracker.force(next.orientation);
+        }
     }
 
     boolean isSwitchRequested() {
         return switchRequested;
+    }
+
+    boolean isRestartRequested() {
+        return restartRequested;
     }
 
     /** Requests a new IDR frame from the encoder (the PC asks for one right after it connects). */
@@ -138,10 +184,12 @@ final class CameraEncoder implements Closeable {
         }
     }
 
-    /** Stops this encoder so the server can restart it with the other camera. */
-    void requestSwitch(int newFacing) {
-        facing = newFacing;
-        switchRequested = true;
+    /** Rotates the picture so it is upright for the PC however the phone is turned. */
+    private void applyDeviceDegrees(int deviceDegrees) {
+        GlRenderer gl = renderer;
+        if (gl != null) {
+            gl.setRotation((sensorOrientation - deviceDegrees + 360) % 360);
+        }
     }
 
     @Override
@@ -170,6 +218,14 @@ final class CameraEncoder implements Closeable {
             }
         } catch (Exception ignored) {
             // already closed
+        }
+        if (orientation != null) {
+            orientation.stop();
+        }
+        GlRenderer gl = renderer;
+        if (gl != null) {
+            gl.stop(); // releases the camera surface and the EGL window on the encoder's input surface
+            renderer = null;
         }
         try {
             if (codec != null) {
@@ -213,29 +269,53 @@ final class CameraEncoder implements Closeable {
         throw new IOException("no camera with facing " + facing);
     }
 
-    private static Size chooseSize(CameraCharacteristics characteristics) {
+    /**
+     * The camera output size for a requested encode size: the exact size if offered, otherwise the
+     * closest one with the same aspect ratio (preferring not to exceed the request).
+     */
+    static Size chooseSize(CameraCharacteristics characteristics, int width, int height) {
         StreamConfigurationMap map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-        Size[] cameraSizes = map.getOutputSizes(SurfaceTexture.class);
-        for (Size preferred : PREFERRED_SIZES) {
-            for (Size size : cameraSizes) {
-                if (size.equals(preferred)) {
-                    return preferred;
-                }
+        Size[] sizes = map.getOutputSizes(SurfaceTexture.class);
+        Size requested = new Size(width, height);
+        for (Size size : sizes) {
+            if (size.equals(requested)) {
+                return size;
             }
         }
-        Size best = cameraSizes[0];
-        for (Size size : cameraSizes) {
-            if (size.getWidth() <= 1920 && size.getWidth() > best.getWidth()) {
+        double aspect = (double) width / height;
+        Size largestWithin = null;   // same aspect ratio, not bigger than requested
+        Size smallestOver = null;    // same aspect ratio, everything is bigger than requested
+        for (Size size : sizes) {
+            if (Math.abs(size.getWidth() / (double) size.getHeight() - aspect) >= 0.02) {
+                continue;
+            }
+            boolean within = size.getWidth() <= width && size.getHeight() <= height;
+            if (within && (largestWithin == null || size.getWidth() > largestWithin.getWidth())) {
+                largestWithin = size;
+            } else if (!within && (smallestOver == null || size.getWidth() < smallestOver.getWidth())) {
+                smallestOver = size;
+            }
+        }
+        if (largestWithin != null) {
+            return largestWithin;
+        }
+        if (smallestOver != null) {
+            return smallestOver;
+        }
+        Size best = null; // a different aspect ratio altogether: the largest up to 1080p-wide
+        for (Size size : sizes) {
+            if (size.getWidth() <= 1920 && (best == null || size.getWidth() > best.getWidth())) {
                 best = size;
             }
         }
-        return best;
+        return best != null ? best : sizes[0];
     }
 
-    private static Range<Integer> chooseFpsRange(CameraCharacteristics characteristics) {
+    /** The AE range with the highest fixed rate that does not exceed {@code fps}. */
+    private static Range<Integer> chooseFpsRange(CameraCharacteristics characteristics, int fps) {
         Range<Integer> best = null;
         for (Range<Integer> range : characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)) {
-            if (range.getUpper() > FPS) {
+            if (range.getUpper() > fps) {
                 continue;
             }
             if (best == null || range.getUpper() > best.getUpper()
@@ -243,11 +323,12 @@ final class CameraEncoder implements Closeable {
                 best = range;
             }
         }
-        return best;
+        return best != null ? best : Range.create(15, 30);
     }
 
     @SuppressLint("MissingPermission")
-    private void startCamera(CameraManager manager, String cameraId, Range<Integer> fpsRange) throws Exception {
+    private void startCamera(CameraManager manager, String cameraId, Range<Integer> fpsRange, Surface target)
+            throws Exception {
         CountDownLatch ready = new CountDownLatch(1);
         AtomicReference<Exception> failure = new AtomicReference<>();
 
@@ -257,7 +338,7 @@ final class CameraEncoder implements Closeable {
                 session = configured;
                 try {
                     CaptureRequest.Builder request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
-                    request.addTarget(inputSurface);
+                    request.addTarget(target);
                     request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
                     request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
                     configured.setRepeatingRequest(request.build(), null, handler);
@@ -281,11 +362,11 @@ final class CameraEncoder implements Closeable {
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         SessionConfiguration config = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
-                                Collections.singletonList(new OutputConfiguration(inputSurface)),
+                                Collections.singletonList(new OutputConfiguration(target)),
                                 command -> handler.post(command), sessionCallback);
                         device.createCaptureSession(config);
                     } else {
-                        device.createCaptureSession(Collections.singletonList(inputSurface), sessionCallback, handler);
+                        device.createCaptureSession(Collections.singletonList(target), sessionCallback, handler);
                     }
                 } catch (Exception e) {
                     failure.set(e);
@@ -295,7 +376,7 @@ final class CameraEncoder implements Closeable {
 
             @Override
             public void onDisconnected(CameraDevice device) {
-                failure.compareAndSet(null, new IOException("camera disconnected (is the app in the foreground?)"));
+                failure.compareAndSet(null, new IOException("camera disconnected (is the VirCam service running?)"));
                 device.close();
                 camera = null;
                 ready.countDown();
@@ -321,10 +402,10 @@ final class CameraEncoder implements Closeable {
 
     // ---- encoder --------------------------------------------------------------------------------
 
-    private void startEncoder(Size size) throws IOException {
-        MediaFormat format = baseFormat(size);
+    private void startEncoder(Size size, int fps, int bitrateKbps) throws IOException {
+        MediaFormat format = baseFormat(size, fps, bitrateKbps);
         try {
-            MediaCodecInfo info = findEncoder(size);
+            MediaCodecInfo info = findEncoder(size, fps);
             format = lowLatencyFormat(format);
             codec = MediaCodec.createByCodecName(info.getName());
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -332,7 +413,7 @@ final class CameraEncoder implements Closeable {
             // Fall back to the platform default encoder with the base format only.
             releaseCodec();
             codec = MediaCodec.createEncoderByType(MIME_AVC);
-            codec.configure(baseFormat(size), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            codec.configure(baseFormat(size, fps, bitrateKbps), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         }
         inputSurface = codec.createInputSurface();
         codec.start();
@@ -340,13 +421,23 @@ final class CameraEncoder implements Closeable {
         drainThread.start();
     }
 
-    private static MediaFormat baseFormat(Size size) {
+    static int defaultBitrateKbps(int width) {
+        return width >= 1920 ? 8_000 : width >= 1280 ? 4_000 : 1_500;
+    }
+
+    private static MediaFormat baseFormat(Size size, int fps, int bitrateKbps) {
         MediaFormat format = MediaFormat.createVideoFormat(MIME_AVC, size.getWidth(), size.getHeight());
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, size.getWidth() >= 1920 ? 8_000_000 : 4_000_000);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
+        format.setInteger(MediaFormat.KEY_BIT_RATE,
+                (bitrateKbps > 0 ? bitrateKbps : defaultBitrateKbps(size.getWidth())) * 1000);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-        format.setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000 / FPS);
+        format.setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000 / fps);
+        // Full-range BT.601 like the camera's own output (and like the pre-GL pipeline); the hello tells the PC what
+        // the encoder actually produced, in case a device ignores these hints.
+        format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL);
+        format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC);
+        format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
         return format;
     }
 
@@ -361,8 +452,8 @@ final class CameraEncoder implements Closeable {
         return format;
     }
 
-    /** Picks a hardware H.264 encoder that supports {@code size}; falls back to any encoder that does. */
-    private static MediaCodecInfo findEncoder(Size size) {
+    /** Picks a hardware H.264 encoder that supports {@code size} at {@code fps}; falls back to any encoder that does. */
+    private static MediaCodecInfo findEncoder(Size size, int fps) {
         MediaCodecInfo fallback = null;
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (!info.isEncoder()) {
@@ -373,7 +464,7 @@ final class CameraEncoder implements Closeable {
                     continue;
                 }
                 MediaCodecInfo.VideoCapabilities caps = info.getCapabilitiesForType(type).getVideoCapabilities();
-                if (caps == null || !caps.areSizeAndRateSupported(size.getWidth(), size.getHeight(), FPS)) {
+                if (caps == null || !caps.areSizeAndRateSupported(size.getWidth(), size.getHeight(), fps)) {
                     continue;
                 }
                 boolean hardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
@@ -388,7 +479,8 @@ final class CameraEncoder implements Closeable {
             }
         }
         if (fallback == null) {
-            throw new IllegalArgumentException("no H.264 encoder supports " + size.getWidth() + "x" + size.getHeight());
+            throw new IllegalArgumentException("no H.264 encoder supports " + size.getWidth() + "x" + size.getHeight()
+                    + " @" + fps);
         }
         return fallback;
     }
@@ -404,14 +496,36 @@ final class CameraEncoder implements Closeable {
         codec = null;
     }
 
+    private void sendHello(MediaFormat outputFormat) throws IOException, JSONException {
+        if (helloSent) {
+            return;
+        }
+        helloSent = true;
+        sink.writeText(StreamServer.TYPE_CONTROL, new JSONObject()
+                .put("event", "hello")
+                .put("width", actualWidth)
+                .put("height", actualHeight)
+                .put("fps", actualFps)
+                .put("encoder", codec.getName())
+                .put("facing", settings.facingName())
+                .put("mirror", settings.mirror)
+                .put("orientation", settings.orientation)
+                .put("bitrateKbps", settings.bitrateKbps)
+                // What we asked the encoder for (the output format's own report is unreliable on some
+                // encoders); the PC reads the real value from the SPS VUI when the stream carries one.
+                .put("colorFlags", StreamServer.COLOR_FULL_RANGE)
+                .toString());
+    }
+
     private void drainEncoder() {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         byte[] packet = new byte[256 * 1024];
         long lastReport = System.nanoTime();
+        MediaCodec running = codec;
         while (!closed) {
             int index;
             try {
-                index = codec.dequeueOutputBuffer(info, 10_000);
+                index = running.dequeueOutputBuffer(info, 10_000);
             } catch (IllegalStateException e) {
                 break; // codec stopped by close()
             }
@@ -419,13 +533,20 @@ final class CameraEncoder implements Closeable {
                 continue;
             }
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                listener.onStatus("encoder output: " + codec.getOutputFormat());
+                MediaFormat outputFormat = running.getOutputFormat();
+                listener.onStatus("encoder output: " + outputFormat);
+                try {
+                    sendHello(outputFormat);
+                } catch (IOException | JSONException e) {
+                    clientGone = true;
+                    break;
+                }
                 continue;
             }
             if (index < 0) {
                 continue;
             }
-            ByteBuffer buffer = codec.getOutputBuffer(index);
+            ByteBuffer buffer = running.getOutputBuffer(index);
             if (buffer != null && info.size > 0) {
                 if (info.size > packet.length) {
                     packet = new byte[info.size];
@@ -437,6 +558,9 @@ final class CameraEncoder implements Closeable {
                 int type = config ? StreamServer.TYPE_VIDEO_CONFIG : StreamServer.TYPE_VIDEO_FRAME;
                 int flags = (info.flags & MediaCodec.BUFFER_FLAG_SYNC_FRAME) != 0 ? StreamServer.FLAG_KEYFRAME : 0;
                 try {
+                    if (!helloSent) {
+                        sendHello(running.getOutputFormat()); // encoder did not announce its format first
+                    }
                     sink.write(type, flags, info.presentationTimeUs, packet, info.size);
                     encodedFrames++;
                     encodedBytes += info.size;
@@ -445,13 +569,13 @@ final class CameraEncoder implements Closeable {
                         latencySumUs += Math.max(0, System.nanoTime() / 1000 - info.presentationTimeUs);
                         timedFrames++;
                     }
-                } catch (IOException e) {
+                } catch (IOException | JSONException e) {
                     clientGone = true; // the PC client went away
-                    codec.releaseOutputBuffer(index, false);
+                    running.releaseOutputBuffer(index, false);
                     break;
                 }
             }
-            codec.releaseOutputBuffer(index, false);
+            running.releaseOutputBuffer(index, false);
 
             long now = System.nanoTime();
             if (now - lastReport >= 1_000_000_000L) {

@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "common/frame_wire.h"
+#include "core/frame_hub.h"
+#include "core/settings.h"
 #include "core/socket.h"
 
 namespace vircam {
@@ -14,9 +16,11 @@ struct HostOptions {
     std::string adbPath = "adb.exe";
     std::string apkPath;              // installed on the phone if the app is missing or outdated
     std::string stopFile;             // optional (console/dev): stop when this file exists
+    std::string dumpPath;             // optional (console/dev): write the received H.264 stream here
     bool registerCamera = true;       // create the MF virtual camera for this session
     bool installAlways = false;       // reinstall apkPath on every connection (development) instead of only when missing
-    uint32_t colorFlags = frame_wire::kColorFullRange; // how the phone's H.264 stream is encoded
+    uint32_t colorFlags = frame_wire::kColorFullRange; // fallback when the phone does not report its colour coding
+    VideoSettings video;              // initial picture settings (normally from LoadSettings)
     const wchar_t* cameraName = L"VirCam";
 };
 
@@ -28,6 +32,7 @@ struct HostStatus {
     std::string encoder;      // the phone's encoder name
     std::string facing;       // "back" or "front" as reported by the phone
     bool virtualCamera = false; // the MF virtual camera is registered and started
+    bool mirror = false;      // the phone mirrors the picture
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t fps = 0;         // measured
@@ -56,13 +61,17 @@ public:
     void RequestStop();
     void Reconnect();                             // drop the current connection and connect again
     void SwitchCamera(const std::string& facing); // "front" or "back"
+    void SendControl(const std::string& json);     // queues any control message for the phone (console/testing)
+    // Changes the picture settings: remembered (registry), sent to the phone, applied at the next connection.
+    void ApplySettings(const VideoSettings& settings);
+    VideoSettings Settings() const;
     void SetPreviewEnabled(bool enabled) { previewEnabled_ = enabled && onPreview_ != nullptr; }
     HostStatus Status() const;
 
 private:
     void UpdateStatus(const std::function<void(HostStatus&)>& mutate);
     bool ShouldStop() const;
-    void StreamLoop(PacketConnection& connection, class H264Decoder& decoder, class FrameHub& hub);
+    void StreamLoop(PacketConnection& connection, class H264Decoder& decoder, Packet first);
 
     HostOptions options_;
     StatusCallback onStatus_;
@@ -72,8 +81,11 @@ private:
 
     mutable std::mutex mutex_;
     HostStatus status_;
+    VideoSettings video_;
     std::vector<std::string> commands_;        // queued control messages for the phone
     PacketConnection* activeConnection_ = nullptr;
+
+    FrameHub hub_;                             // serves frames to the MF media source
 };
 
 } // namespace vircam

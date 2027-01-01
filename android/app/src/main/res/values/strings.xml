@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">VirCam</string>
-    <string name="switch_lens">Switch lens</string>
+    <string name="switch_lens">Switch camera</string>
+    <string name="stop_service">Stop VirCam</string>
+    <string name="hint">Keep the phone connected over USB. The picture keeps flowing when you leave this screen or turn it off; stop it here or from the notification.</string>
+    <string name="notification_channel">VirCam status</string>
+    <string name="notification_starting">Starting…</string>
+    <string name="notification_waiting">Waiting for the PC</string>
+    <string name="notification_streaming">Streaming to the PC</string>
+    <string name="notification_stop">Stop</string>
 </resources>
