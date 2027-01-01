@@ -333,6 +333,9 @@ void HostEngine::Run() {
         Sleep(300);
     }
 
+    if (forwardedPort >= 0) {
+        adb.Run({"-s", forwardedSerial, "forward", "--remove", "tcp:" + std::to_string(forwardedPort)});
+    }
     if (camera) {
         camera->Remove();
         camera.Reset();
