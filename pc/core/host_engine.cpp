@@ -122,8 +122,9 @@ private:
 
 } // namespace
 
-HostEngine::HostEngine(HostOptions options, StatusCallback onStatus, PreviewCallback onPreview)
-    : options_(std::move(options)), onStatus_(std::move(onStatus)), onPreview_(std::move(onPreview)) {
+HostEngine::HostEngine(HostOptions options, StatusCallback onStatus, PreviewCallback onPreview, LogCallback onLog)
+    : options_(std::move(options)), onStatus_(std::move(onStatus)), onPreview_(std::move(onPreview)),
+      onLog_(std::move(onLog)) {
     status_.state = HostStatus::State::Starting;
     video_ = options_.video;
 }
@@ -564,6 +565,12 @@ void HostEngine::StreamLoop(PacketConnection& connection, H264Decoder& decoder, 
                     s.width = expectedWidth;
                     s.height = expectedHeight;
                 });
+            } else if (text.find("\"event\":\"log\"") != std::string::npos) {
+                // Phone-side diagnostics (camera transform, device orientation): logcat is not readable on every phone.
+                std::string line;
+                if (onLog_ && FindJsonString(text, "text", line)) {
+                    onLog_("phone: " + line);
+                }
             }
             break;
         }

@@ -117,6 +117,8 @@ int main(int argc, char** argv) {
                     s.virtualCamera ? " [virtual camera OK]" : " [virtual camera NOT available]");
             }
         }
+    }, {}, [](const std::string& line) {
+        Log("%s", line.c_str()); // the engine's diagnostic lines, e.g. the phone's camera and orientation reports
     });
 
     // Lines typed on stdin are forwarded to the phone as control messages, e.g.

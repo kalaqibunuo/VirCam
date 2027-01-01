@@ -54,8 +54,9 @@ class HostEngine {
 public:
     using StatusCallback = std::function<void(const HostStatus&)>;
     using PreviewCallback = std::function<void(const uint8_t* bgra, int width, int height)>;
+    using LogCallback = std::function<void(const std::string& line)>;
 
-    HostEngine(HostOptions options, StatusCallback onStatus, PreviewCallback onPreview = {});
+    HostEngine(HostOptions options, StatusCallback onStatus, PreviewCallback onPreview = {}, LogCallback onLog = {});
     ~HostEngine();
     HostEngine(const HostEngine&) = delete;
     HostEngine& operator=(const HostEngine&) = delete;
@@ -85,6 +86,7 @@ private:
     HostOptions options_;
     StatusCallback onStatus_;
     PreviewCallback onPreview_;
+    LogCallback onLog_;                        // diagnostic lines (e.g. the phone's camera/orientation reports)
     std::atomic<bool> stop_{false};
     std::atomic<bool> previewEnabled_{false};
 

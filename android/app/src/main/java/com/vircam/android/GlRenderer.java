@@ -35,9 +35,9 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>Two rotations are involved. The camera's buffers may already be turned (many HALs rotate
  * preview-type streams by the sensor orientation through the buffer transform, which the
- * SurfaceTexture reports as its transform matrix). The renderer reads that rotation from the
- * matrix, so the picture is neither turned twice nor stretched, and then turns it further to match
- * the device orientation.
+ * SurfaceTexture reports as its transform matrix; some also mirror front-camera streams). The
+ * renderer reads that from the matrix, undoes the mirroring and turns the picture only by the
+ * remaining amount, so it is neither turned twice nor stretched.
  */
 final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private static final String TAG = "VirCam";
@@ -70,11 +70,21 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
             1f, 1f, 1f, 1f,
     };
 
+    /** Flips the quad's texture coordinate left-to-right: (s, t) -> (1 - s, t). */
+    private static final float[] UNMIRROR = {
+            -1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            1f, 0f, 0f, 1f,
+    };
+
     private final HandlerThread thread = new HandlerThread("vircam-gl");
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final java.util.function.Consumer<String> diagnostics; // receives the buffer-transform line (also sent to the PC)
 
     // Scratch matrices, only touched on the GL thread.
     private final float[] texMatrix = new float[16];
+    private final float[] drawMatrix = new float[16];
     private final float[] mvp = new float[16];
     private final float[] srcToPixel = new float[16];
     private final float[] rotate = new float[16];
@@ -102,19 +112,40 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private int bufferHeight;
     private int outputWidth;   // the encoder's input surface
     private int outputHeight;
-    private int contentWidth;  // the picture as displayed once the buffer's own rotation is applied
+    private int contentWidth;  // the picture as displayed once the buffer's own transform is applied
     private int contentHeight;
-    private volatile int sourceRotation; // 0/90/180/270: how far the camera's buffers are already turned (clockwise)
+    private BufferTransform transform;   // what the camera's buffer transform does (GL thread)
+    private int sourceRotation;          // how far the camera's buffers are already turned (clockwise)
+    private boolean sourceMirrored;      // and mirrored horizontally afterwards
     private volatile int sensorOrientation;
+    private volatile boolean front;         // the camera looks back at the viewer: turning the phone turns the picture the other way
     private volatile int deviceDegrees;  // how far the phone is turned clockwise from upright
-    private volatile int rotation;       // clockwise degrees applied on top of sourceRotation
     private volatile boolean mirror;
+    private int rotation;       // clockwise degrees applied on top of sourceRotation (GL thread)
+    private int reportedRotation = Integer.MIN_VALUE;
     private long drawnFrames;
 
     private long statsStartNs;
     private long statsSensorAgeNs;
     private long statsSwapNs;
     private long statsFrames;
+
+    /** What the camera's buffer transform does to the picture; see {@link #analyzeTransform}. */
+    static final class BufferTransform {
+        int rotation;     // how far the buffer is already turned (clockwise)
+        boolean mirrored; // and mirrored horizontally afterwards (some HALs do this for front cameras)
+        int width;        // the picture as displayed: the part of the buffer the quad covers
+        int height;
+
+        boolean sameAs(BufferTransform other) {
+            return other != null && rotation == other.rotation && mirrored == other.mirrored
+                    && width == other.width && height == other.height;
+        }
+    }
+
+    GlRenderer(java.util.function.Consumer<String> diagnostics) {
+        this.diagnostics = diagnostics;
+    }
 
     /**
      * Prepares the GL thread and the encoder surface. {@code bufferWidth x bufferHeight} is the
@@ -156,14 +187,16 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
     }
 
     /**
-     * Turns the picture so it is upright for how the phone is held: {@code sensorOrientation} is
-     * the camera's {@code SENSOR_ORIENTATION}, {@code deviceDegrees} how far the phone is turned
-     * clockwise from its natural upright orientation (0/90/180/270). Takes effect on the next frame.
+     * Tells the renderer how the picture has to end up: {@code sensorOrientation} is the camera's
+     * {@code SENSOR_ORIENTATION}, {@code front} whether that camera looks the same way as the
+     * viewer (the picture then turns the other way when the phone is turned), {@code deviceDegrees}
+     * how far the phone is turned clockwise from its natural upright orientation (0/90/180/270)
+     * as seen when looking at the screen. Takes effect on the next frame.
      */
-    void setUpright(int sensorOrientation, int deviceDegrees) {
+    void setUpright(int sensorOrientation, boolean front, int deviceDegrees) {
         this.sensorOrientation = sensorOrientation;
+        this.front = front;
         this.deviceDegrees = deviceDegrees;
-        updateRotation();
     }
 
     void setMirror(boolean enabled) {
@@ -190,24 +223,37 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
     }
 
     /**
-     * The clockwise rotation the buffer's transform already applies to the picture, i.e. which
-     * corner of the displayed quad the buffer's top-left pixel ends up in. 0 for the usual plain
-     * vertical flip, 90 for a HAL that turns preview streams by the sensor orientation.
+     * Reads the camera's buffer transform out of the SurfaceTexture's matrix, which maps the quad's
+     * texture coordinates (s, t; t up) to buffer coordinates (u, v; v down):
+     * (u, v) = (m0*s + m4*t + m12, m1*s + m5*t + m13). For every buffer transform Android uses,
+     * each display axis follows one buffer axis, so which column of the matrix is non-zero tells
+     * the axis and its sign the direction; a mirroring transform flips the sign pattern. The
+     * column's magnitude is the fraction of the buffer axis the quad covers (1 unless cropped).
      */
-    static int rotationOfTransform(float[] m) {
-        // (s, t) = (m0*u + m4*v + m12, m1*u + m5*v + m13); find (u, v) for the buffer's top-left (0, 0).
-        float det = m[0] * m[5] - m[4] * m[1];
-        if (Math.abs(det) < 0.5f) {
-            return 0;
+    static BufferTransform analyzeTransform(float[] m, int bufferWidth, int bufferHeight) {
+        boolean swapped = Math.abs(m[1]) > Math.abs(m[0]); // the display's x follows the buffer's v axis
+        float sCol = swapped ? m[1] : m[0];
+        float tCol = swapped ? -m[4] : -m[5];
+        int rotation = swapped ? (sCol < 0 ? 90 : 270) : (sCol > 0 ? 0 : 180);
+        boolean mirrored = (tCol > 0) != (rotation == 0 || rotation == 90);
+        if (mirrored) {
+            // A mirror after a turn is a turn the other way before it.
+            rotation = swapped ? (360 - rotation) % 360 : (180 - rotation) % 360;
         }
-        float u = (m[5] * -m[12] - m[4] * -m[13]) / det;
-        float v = (m[0] * -m[13] - m[1] * -m[12]) / det;
-        boolean right = u > 0.5f;
-        boolean top = v > 0.5f; // the quad's v axis points up
-        if (top) {
-            return right ? 90 : 0;
+        float across = Math.abs(sCol);
+        float down = Math.abs(tCol);
+        if (across < 0.01f || down < 0.01f) { // not a usable matrix: assume the plain buffer
+            rotation = 0;
+            mirrored = false;
+            swapped = false;
+            across = down = 1f;
         }
-        return right ? 180 : 270;
+        BufferTransform result = new BufferTransform();
+        result.rotation = rotation;
+        result.mirrored = mirrored;
+        result.width = Math.round(swapped ? across * bufferHeight : across * bufferWidth);
+        result.height = Math.round(swapped ? down * bufferWidth : down * bufferHeight);
+        return result;
     }
 
     // ---- GL thread -------------------------------------------------------------------------------
@@ -387,26 +433,48 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
         }
     }
 
+    /** Keeps track of what the camera's buffers already bring; logs whenever it changes. */
+    private void readBufferTransform() {
+        BufferTransform now = analyzeTransform(texMatrix, bufferWidth, bufferHeight);
+        if (now.sameAs(transform)) {
+            return;
+        }
+        transform = now;
+        sourceRotation = now.rotation;
+        sourceMirrored = now.mirrored;
+        contentWidth = now.width;
+        contentHeight = now.height;
+        updateRotation();
+        diagnostics.accept(String.format(Locale.US,
+                "camera buffer %dx%d -> turned %d%s, picture %dx%d; applied rotation %d (sensor %d, %s camera, device %d)"
+                        + "; matrix [%.3f %.3f %.3f %.3f %.3f %.3f]",
+                bufferWidth, bufferHeight, now.rotation, now.mirrored ? " + mirrored" : "", now.width, now.height, rotation,
+                sensorOrientation, front ? "front" : "back", deviceDegrees, texMatrix[0], texMatrix[1], texMatrix[4],
+                texMatrix[5], texMatrix[12], texMatrix[13]));
+    }
+
+    /**
+     * How far the picture is still turned (clockwise) after the buffer's own transform: to the
+     * sensor orientation, then for how far the phone itself is turned. A rear camera looks the
+     * same way as the viewer, so a phone turned clockwise shows the world turned counter-clockwise
+     * and the picture is turned clockwise too; a front camera looks back at the viewer, which
+     * reverses that.
+     */
     private void updateRotation() {
-        rotation = ((sensorOrientation - deviceDegrees - sourceRotation) % 360 + 360) % 360;
+        int turn = front ? -deviceDegrees : deviceDegrees;
+        rotation = ((sensorOrientation + turn - sourceRotation) % 360 + 360) % 360;
     }
 
     private void drawFrame() {
         long drawStart = System.nanoTime();
         cameraTexture.updateTexImage();
         cameraTexture.getTransformMatrix(texMatrix);
-
-        // The buffer's own rotation decides whether the picture is landscape or portrait as displayed.
-        int detected = rotationOfTransform(texMatrix);
-        if (detected != sourceRotation || drawnFrames == 0) {
-            sourceRotation = detected;
-            boolean turned = detected == 90 || detected == 270;
-            contentWidth = turned ? bufferHeight : bufferWidth;
-            contentHeight = turned ? bufferWidth : bufferHeight;
-            updateRotation();
-            if (drawnFrames == 0) {
-                Log.i(TAG, "camera buffers come pre-rotated by " + detected + " degrees; content " + contentWidth + "x"
-                        + contentHeight + ", applied rotation " + rotation);
+        readBufferTransform();
+        updateRotation();
+        if (rotation != reportedRotation) { // the phone was turned (or the tracker was told a new orientation)
+            reportedRotation = rotation;
+            if (drawnFrames > 0) {
+                diagnostics.accept("picture turned " + rotation + " degrees clockwise");
             }
         }
 
@@ -416,7 +484,13 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
         GLES20.glUseProgram(program);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId);
-        GLES20.glUniformMatrix4fv(texMatrixLocation, 1, false, texMatrix, 0);
+        if (sourceMirrored) {
+            // Show what the camera really sees; the mirror option is applied to that below.
+            Matrix.multiplyMM(drawMatrix, 0, texMatrix, 0, UNMIRROR, 0);
+        } else {
+            System.arraycopy(texMatrix, 0, drawMatrix, 0, 16);
+        }
+        GLES20.glUniformMatrix4fv(texMatrixLocation, 1, false, drawMatrix, 0);
         computeMvp();
         GLES20.glUniformMatrix4fv(mvpLocation, 1, false, mvp, 0);
 

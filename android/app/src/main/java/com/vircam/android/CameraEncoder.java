@@ -19,6 +19,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.util.Log;
 import android.util.Range;
 import android.util.Size;
 import android.view.Surface;
@@ -57,6 +58,7 @@ final class CameraEncoder implements Closeable {
     private Thread drainThread;
     private volatile GlRenderer renderer;
     private DeviceOrientation orientation;
+    private volatile int appliedOrientation; // the orientation the tracker was last told (settings may lag behind)
     private int sensorOrientation; // needed by the renderer to tell how far to turn the picture
 
     private volatile boolean switchRequested;
@@ -97,6 +99,8 @@ final class CameraEncoder implements Closeable {
             Size output = new Size(settings.width, settings.height);
             Size wanted = output.getWidth() >= output.getHeight() ? output : new Size(output.getHeight(), output.getWidth());
             Size cameraSize = chooseSize(characteristics, wanted.getWidth(), wanted.getHeight());
+            report("camera " + settings.facingName() + " (" + cameraId + "): sensor orientation " + sensorOrientation
+                    + ", stream " + cameraSize.getWidth() + "x" + cameraSize.getHeight());
             Range<Integer> fpsRange = chooseFpsRange(characteristics, settings.fps);
             actualWidth = output.getWidth();
             actualHeight = output.getHeight();
@@ -107,7 +111,7 @@ final class CameraEncoder implements Closeable {
             // Rotation (and any portrait output) needs the GL step; without it the camera feeds the
             // encoder directly, which only works for a landscape picture in sensor orientation.
             Surface target = inputSurface;
-            GlRenderer gl = new GlRenderer();
+            GlRenderer gl = new GlRenderer(this::report);
             boolean glReady;
             try {
                 glReady = gl.start(inputSurface, cameraSize.getWidth(), cameraSize.getHeight(), output.getWidth(), output.getHeight());
@@ -122,8 +126,10 @@ final class CameraEncoder implements Closeable {
                 renderer = gl;
                 gl.setMirror(settings.mirror);
                 target = gl.getInputSurface();
-                orientation = new DeviceOrientation(context, handler, degrees -> gl.setUpright(sensorOrientation, degrees));
+                orientation = new DeviceOrientation(context, handler,
+                        degrees -> gl.setUpright(sensorOrientation, settings.isFront(), degrees), this::report);
                 orientation.start();
+                appliedOrientation = settings.orientation;
                 orientation.force(settings.orientation);
             }
 
@@ -160,7 +166,8 @@ final class CameraEncoder implements Closeable {
             gl.setMirror(next.mirror);
         }
         DeviceOrientation tracker = orientation;
-        if (tracker != null && next.orientation != settings.orientation) {
+        if (tracker != null && next.orientation != appliedOrientation) {
+            appliedOrientation = next.orientation;
             tracker.force(next.orientation);
         }
     }
@@ -171,6 +178,19 @@ final class CameraEncoder implements Closeable {
 
     boolean isRestartRequested() {
         return restartRequested;
+    }
+
+    /**
+     * A diagnostic line: logged, and also sent to the PC while a client is connected. The PC logs it;
+     * logcat is not reliably readable on every phone (some throttle app logs heavily).
+     */
+    private void report(String text) {
+        Log.i("VirCam", text);
+        try {
+            sink.writeText(StreamServer.TYPE_CONTROL, new JSONObject().put("event", "log").put("text", text).toString());
+        } catch (IOException | JSONException ignored) {
+            // the client is gone; the next frame write ends the stream
+        }
     }
 
     /** Requests a new IDR frame from the encoder (the PC asks for one right after it connects). */
