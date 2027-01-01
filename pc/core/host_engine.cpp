@@ -15,6 +15,7 @@
 #include "core/color_convert.h"
 #include "core/h264_decoder_mf.h"
 #include "core/h264_sps.h"
+#include "core/lan.h"
 #include "core/tether.h"
 
 namespace vircam {
@@ -147,6 +148,36 @@ void HostEngine::Reconnect() {
     if (activeConnection_ != nullptr) {
         activeConnection_->Close();
     }
+}
+
+void HostEngine::ConnectWifi(const std::string& host, const std::string& token) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    options_.transport = Transport::Wifi;
+    options_.wifiHost = host;
+    options_.wifiToken = token;
+    if (activeConnection_ != nullptr) {
+        activeConnection_->Close(); // wakes StreamLoop so Run() retries with the new transport
+    }
+}
+
+Transport HostEngine::TransportNow() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return options_.transport;
+}
+
+bool HostEngine::WifiConfigured() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !options_.wifiHost.empty() || !options_.wifiToken.empty();
+}
+
+std::string HostEngine::WifiHost() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return options_.wifiHost;
+}
+
+std::string HostEngine::WifiToken() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return options_.wifiToken;
 }
 
 void HostEngine::SwitchCamera(const std::string& facing) {
@@ -300,15 +331,16 @@ void HostEngine::Run() {
     std::string forwardedSerial; // the device the current adb forward belongs to
     int forwardedPort = -1;
     while (!ShouldStop()) {
+        const Transport transport = TransportNow();
         bool adbTried = false;
         AdbAttempt adbOutcome = AdbAttempt::NoDevice;
-        if (options_.transport != Transport::Tether) {
+        if (transport == Transport::Auto || transport == Transport::Adb) {
             adbOutcome = TryAdb(adb, decoder, forwardedSerial, forwardedPort);
             if (adbOutcome == AdbAttempt::Streamed) {
                 continue;
             }
             adbTried = true;
-            if (options_.transport == Transport::Adb) {
+            if (transport == Transport::Adb) {
                 if (adbOutcome == AdbAttempt::NoDevice) {
                     UpdateStatus([](HostStatus& s) {
                         s.state = HostStatus::State::NoPhone;
@@ -329,19 +361,38 @@ void HostEngine::Run() {
 
         // Auto fallback (or tether-only): USB tethering exposes the phone as a network adapter on
         // the same cable, so the stream runs as plain TCP without adb or USB debugging.
-        if (TryTether(decoder)) {
+        const bool tetherWanted = transport == Transport::Tether || transport == Transport::Auto;
+        if (tetherWanted && TryTether(decoder)) {
             continue;
         }
 
+        // Same-Wi-Fi transport: explicit address + pairing token (Auto only tries it when a host
+        // was configured; it is the last fallback after adb and USB tethering).
+        const bool wifiWanted = transport == Transport::Wifi
+                || (transport == Transport::Auto && WifiConfigured());
+        if (wifiWanted) {
+            const std::string wifiHost = WifiHost();
+            const std::string wifiToken = WifiToken();
+            if (TryWifi(wifiHost, wifiToken, decoder)) {
+                continue;
+            }
+        }
+
         if (!adbTried || adbOutcome == AdbAttempt::NoDevice) {
-            // TryTether already published a "tethering detected / open the app" status when an
-            // adapter is present; only report the generic waiting state when neither path is up.
-            const bool tetherPresent = options_.tetherHost.empty() ? HasTetherAdapter() : true;
-            if (!tetherPresent) {
+            // TryTether/TryWifi already published a status when their link is present/configured;
+            // only report the generic waiting state when no path is up.
+            bool statusPublished = false;
+            if (tetherWanted) {
+                statusPublished = options_.tetherHost.empty() ? HasTetherAdapter() : true;
+            }
+            if (!statusPublished && wifiWanted) {
+                statusPublished = true;
+            }
+            if (!statusPublished) {
                 UpdateStatus([&](HostStatus& s) {
                     s.state = HostStatus::State::NoPhone;
                     s.channel.clear();
-                    s.detail = options_.transport == Transport::Tether
+                    s.detail = transport == Transport::Tether
                             ? "waiting for a phone with USB tethering enabled"
                             : "waiting for a phone (USB debugging authorized, or USB tethering enabled)";
                     s.fps = 0;
@@ -531,6 +582,128 @@ bool HostEngine::TryTether(H264Decoder& decoder) {
         s.state = HostStatus::State::Connecting;
         s.channel = "tether";
         s.detail = "connected over USB tethering, waiting for the phone stream";
+        s.fps = 0;
+        s.mbps = 0;
+        s.latencyMs = -1;
+    });
+    StreamLoop(*connection, decoder, std::move(first));
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activeConnection_ = nullptr;
+    }
+    connection->Close();
+    decoder.Close();
+    Sleep(300);
+    return true;
+}
+
+bool HostEngine::TryWifi(const std::string& host, const std::string& token, H264Decoder& decoder) {
+    if (token.empty()) {
+        UpdateStatus([](HostStatus& s) {
+            s.state = HostStatus::State::Connecting;
+            s.channel = "wifi";
+            s.device.clear();
+            s.detail = "same-Wi-Fi connection needs the pairing code shown in the VirCam app";
+            s.fps = 0;
+            s.mbps = 0;
+            s.latencyMs = -1;
+        });
+        return false;
+    }
+
+    std::vector<std::string> hosts;
+    if (!host.empty()) {
+        hosts.push_back(host);
+    } else {
+        UpdateStatus([](HostStatus& s) {
+            s.state = HostStatus::State::Connecting;
+            s.channel = "wifi";
+            s.device.clear();
+            s.detail = "searching for the phone on this Wi-Fi";
+            s.fps = 0;
+            s.mbps = 0;
+            s.latencyMs = -1;
+        });
+        hosts = DiscoverWifiPhones(1200);
+        if (hosts.empty()) {
+            UpdateStatus([](HostStatus& s) {
+                s.state = HostStatus::State::Connecting;
+                s.channel = "wifi";
+                s.detail = "no phone found on this Wi-Fi; enable same-Wi-Fi sharing in the VirCam app and keep it in the foreground";
+                s.fps = 0;
+                s.mbps = 0;
+                s.latencyMs = -1;
+            });
+            return false;
+        }
+    }
+
+    UpdateStatus([](HostStatus& s) {
+        s.state = HostStatus::State::Connecting;
+        s.channel = "wifi";
+        s.device.clear();
+        s.detail = "connecting over Wi-Fi";
+        s.fps = 0;
+        s.mbps = 0;
+        s.latencyMs = -1;
+    });
+
+    std::unique_ptr<PacketConnection> connection;
+    Packet first;
+    bool authRejected = false;
+    for (const std::string& candidateHost : hosts) {
+        for (int attempt = 0; attempt < 2 && !ShouldStop(); ++attempt) {
+            Socket socket;
+            if (!socket.Connect(candidateHost.c_str(), protocol::kWifiPort)) {
+                Sleep(300);
+                continue;
+            }
+            auto candidate = std::make_unique<PacketConnection>(std::move(socket));
+            const std::string auth = "{\"cmd\":\"auth\",\"token\":\"" + token + "\"}";
+            candidate->Write(protocol::PacketType::Control, auth.data(), static_cast<uint32_t>(auth.size()));
+            candidate->SetReceiveTimeout(kFirstPacketTimeoutMs);
+            if (candidate->Read(first)) {
+                if (first.type == protocol::PacketType::Control) {
+                    const std::string text(reinterpret_cast<const char*>(first.payload.data()), first.payload.size());
+                    if (text.find("\"event\":\"auth\"") != std::string::npos && text.find("false") != std::string::npos) {
+                        authRejected = true;
+                        break;
+                    }
+                }
+                candidate->SetReceiveTimeout(kStreamTimeoutMs);
+                connection = std::move(candidate);
+                break;
+            }
+            Sleep(300);
+        }
+        if (connection || authRejected) {
+            break;
+        }
+    }
+    if (!connection) {
+        UpdateStatus([&](HostStatus& s) {
+            s.state = HostStatus::State::Connecting;
+            s.channel = "wifi";
+            s.detail = authRejected
+                    ? "Wi-Fi pairing code rejected; check the code shown in the VirCam app"
+                    : "no answer over Wi-Fi; enable same-Wi-Fi sharing in the VirCam app (and keep it in the foreground)";
+            s.fps = 0;
+            s.mbps = 0;
+            s.latencyMs = -1;
+        });
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activeConnection_ = connection.get();
+    }
+    UpdateStatus([](HostStatus& s) {
+        s.state = HostStatus::State::Connecting;
+        s.channel = "wifi";
+        s.device.clear();
+        s.detail = "connected over Wi-Fi, waiting for the phone stream";
         s.fps = 0;
         s.mbps = 0;
         s.latencyMs = -1;

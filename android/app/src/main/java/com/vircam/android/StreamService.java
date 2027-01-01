@@ -22,6 +22,8 @@ import java.util.concurrent.CopyOnWriteArraySet;
 public final class StreamService extends Service implements StreamServer.Listener {
     static final String ACTION_STOP = "com.vircam.android.STOP";
     static final String ACTION_SWITCH_CAMERA = "com.vircam.android.SWITCH_CAMERA";
+    static final String ACTION_WIFI = "com.vircam.android.SET_WIFI";
+    static final String EXTRA_WIFI_ENABLED = "enabled";
     static final String CHANNEL_ID = "vircam";
     static final int NOTIFICATION_ID = 1;
     private static final String TAG = "VirCam";
@@ -45,6 +47,12 @@ public final class StreamService extends Service implements StreamServer.Listene
 
     static void switchCamera(Context context) {
         context.startService(new Intent(context, StreamService.class).setAction(ACTION_SWITCH_CAMERA));
+    }
+
+    static void setWifiSharing(Context context, boolean enabled) {
+        context.startService(new Intent(context, StreamService.class)
+                .setAction(ACTION_WIFI)
+                .putExtra(EXTRA_WIFI_ENABLED, enabled));
     }
 
     static void addListener(StreamServer.Listener listener) {
@@ -81,6 +89,8 @@ public final class StreamService extends Service implements StreamServer.Listene
                 stopSelf();
             } else if (ACTION_SWITCH_CAMERA.equals(action)) {
                 server.switchCamera();
+            } else if (ACTION_WIFI.equals(action)) {
+                server.setWifiEnabled(intent.getBooleanExtra(EXTRA_WIFI_ENABLED, false));
             }
         }
         return START_NOT_STICKY; // a restart from the background could not use the camera anyway

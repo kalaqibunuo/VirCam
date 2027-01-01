@@ -1,8 +1,9 @@
 // VirCam console host (development/CI). Everything real lives in vircam::HostEngine; this wrapper
 // parses command-line options and prints the engine's status as log lines.
 //
-//   vircam_host [--adb <adb.exe>] [--channel auto|adb|tether] [--tether-host <ip>]
-//               [--serve <stopfile>] [--no-camera] [--color <flags>]
+//   vircam_host [--adb <adb.exe>] [--channel auto|adb|tether|wifi] [--tether-host <ip>]
+//               [--wifi-host <phone-ip>] [--wifi-token <pairing-code>] [--serve <stopfile>]
+//               [--no-camera] [--color <flags>]
 //               [--video <WxH[@fps]>] [--bitrate <kbps>] [--mirror] [--orientation <auto|0|90|180|270>]
 //               [--dump <file.h264>]
 // Picture settings default to the saved ones (HKCU\Software\VirCam); the options above override and re-save them.
@@ -61,13 +62,21 @@ int main(int argc, char** argv) {
                 options.transport = Transport::Adb;
             } else if (value == "tether") {
                 options.transport = Transport::Tether;
+            } else if (value == "wifi") {
+                options.transport = Transport::Wifi;
             } else {
-                fprintf(stderr, "vircam_host: --channel expects auto, adb or tether\n");
+                fprintf(stderr, "vircam_host: --channel expects auto, adb, tether or wifi\n");
                 return 1;
             }
             ++i;
         } else if (argument == "--tether-host" && !value.empty()) {
             options.tetherHost = value;
+            ++i;
+        } else if (argument == "--wifi-host" && !value.empty()) {
+            options.wifiHost = value;
+            ++i;
+        } else if (argument == "--wifi-token" && !value.empty()) {
+            options.wifiToken = value;
             ++i;
         } else if (argument == "--serve" && !value.empty()) {
             options.stopFile = value;
@@ -101,10 +110,17 @@ int main(int argc, char** argv) {
             ++i;
         } else {
             fprintf(stderr,
-                    "usage: vircam_host [--adb <adb.exe>] [--channel auto|adb|tether] [--tether-host <ip>] "
+                    "usage: vircam_host [--adb <adb.exe>] [--channel auto|adb|tether|wifi] "
+                    "[--tether-host <ip>] [--wifi-host <phone-ip>] [--wifi-token <pairing-code>] "
                     "[--serve <stopfile>] [--no-camera] [--color <flags>]\n");
             return 1;
         }
+    }
+    if (options.transport == Transport::Wifi && options.wifiToken.empty()) {
+        fprintf(stderr,
+                "vircam_host: --channel wifi requires --wifi-token <pairing-code> "
+                "(--wifi-host <phone-ip> is optional; omit it to discover the phone on the same Wi-Fi)\n");
+        return 1;
     }
     options.adbPath = ExpandEnv(options.adbPath);
     SaveSettings(options.video);

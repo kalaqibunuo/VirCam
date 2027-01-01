@@ -86,7 +86,7 @@ try {
         $bash = Find-Bash
         if (-not $bash) { throw "Git Bash (bash.exe) was not found. Set VIRCAM_BASH or pass -SkipAndroidBuild." }
         $env:VIRCAM_VERSION_NAME = $Version
-        if (-not $env:VIRCAM_VERSION_CODE) { $env:VIRCAM_VERSION_CODE = "1" }
+        if (-not $env:VIRCAM_VERSION_CODE) { $env:VIRCAM_VERSION_CODE = "2" }
         & $bash "android/tools/build-release.sh"
         if ($LASTEXITCODE -ne 0) { throw "Android release build failed with exit code $LASTEXITCODE" }
         $resolvedApk = $releaseApk

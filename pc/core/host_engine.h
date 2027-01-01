@@ -20,9 +20,11 @@ class H264Decoder;
 
 // How the PC reaches the phone:
 //   Auto   - adb tunnel when a USB-debugging-authorized phone is available, otherwise USB tethering
+//            (or same-Wi-Fi when --wifi-host is configured)
 //   Adb    - only `adb forward` (needs USB debugging)
 //   Tether - only USB tethering (phone network sharing over the USB cable, plain TCP, no adb)
-enum class Transport { Auto, Adb, Tether };
+//   Wifi   - only same-Wi-Fi LAN (TCP to the phone's Wi-Fi address, needs wifiHost + wifiToken)
+enum class Transport { Auto, Adb, Tether, Wifi };
 
 struct HostOptions {
     std::string adbPath = "adb.exe";
@@ -30,6 +32,8 @@ struct HostOptions {
     std::string dumpPath;             // optional (console/dev): write the received H.264 stream here
     Transport transport = Transport::Auto;
     std::string tetherHost;           // optional: fixed phone address for the tether transport (dev/testing)
+    std::string wifiHost;             // phone's Wi-Fi IPv4 address (same-Wi-Fi transport)
+    std::string wifiToken;            // pairing code shown in the phone app (same-Wi-Fi transport)
     bool registerCamera = true;       // create the MF virtual camera for this session
     uint32_t colorFlags = frame_wire::kColorFullRange; // fallback when the phone does not report its colour coding
     VideoSettings video;              // initial picture settings (normally from LoadSettings)
@@ -40,7 +44,7 @@ struct HostStatus {
     enum class State { Starting, NoPhone, Connecting, Streaming, Stopped, Error };
     State state = State::Starting;
     std::string detail;       // human-readable, e.g. "waiting for a phone with USB debugging authorized"
-    std::string channel;      // "adb" or "tether" while connecting/streaming, empty when idle
+    std::string channel;      // "adb", "tether" or "wifi" while connecting/streaming, empty when idle
     std::string device;       // e.g. "vivo V2352A"
     std::string encoder;      // the phone's encoder name
     std::string facing;       // "back" or "front" as reported by the phone
@@ -77,6 +81,9 @@ public:
     void Reconnect();                             // drop the current connection and connect again
     void SwitchCamera(const std::string& facing); // "front" or "back"
     void SendControl(const std::string& json);     // queues any control message for the phone (console/testing)
+    // Switches to the same-Wi-Fi transport with these credentials and reconnects immediately.
+    // Kept in memory only (never persisted); pass empty strings to clear.
+    void ConnectWifi(const std::string& host, const std::string& token);
     // Changes the picture settings: remembered (registry), sent to the phone, applied at the next connection.
     void ApplySettings(const VideoSettings& settings);
     VideoSettings Settings() const;
@@ -94,6 +101,13 @@ private:
     // when a session ran. Leaves a "Connecting" status with channel "tether" when the adapter is up
     // but the phone app is not answering.
     bool TryTether(H264Decoder& decoder);
+    // One attempt over the same-Wi-Fi link (TCP to host:kWifiPort, auth control packet first).
+    // Leaves a "Connecting" status with channel "wifi" on failure (detail says why).
+    bool TryWifi(const std::string& host, const std::string& token, H264Decoder& decoder);
+    Transport TransportNow() const;
+    bool WifiConfigured() const;
+    std::string WifiHost() const;
+    std::string WifiToken() const;
     void StreamLoop(PacketConnection& connection, H264Decoder& decoder, Packet first);
     // Creates (or re-creates) the virtual camera so apps are offered the stream's current picture size.
     bool RegisterCamera();

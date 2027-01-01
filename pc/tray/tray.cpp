@@ -1,7 +1,8 @@
 // VirCam tray app: a notification-area icon that runs the HostEngine in the background, plus a
 // preview window showing the phone camera picture. Left click (or the menu) toggles the preview.
 //
-//   vircam_tray [--adb <adb.exe>] [--channel auto|adb|tether] [--tether-host <ip>] [--preview]
+//   vircam_tray [--adb <adb.exe>] [--channel auto|adb|tether|wifi] [--tether-host <ip>]
+//               [--wifi-host <phone-ip>] [--wifi-token <pairing-code>] [--preview]
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -49,6 +50,11 @@ constexpr UINT kPreviewGuide = 310;
 constexpr UINT kPreviewAutostart = 311;
 constexpr UINT kPreviewExit = 312;
 constexpr UINT kPreviewStatusDetail = 313;
+constexpr UINT kPreviewWifiHostLabel = 314;
+constexpr UINT kPreviewWifiHost = 315;
+constexpr UINT kPreviewWifiTokenLabel = 316;
+constexpr UINT kPreviewWifiToken = 317;
+constexpr UINT kPreviewWifiConnect = 318;
 constexpr int kPanelWidth = 288;
 constexpr int kPanelMargin = 12;
 constexpr int kPanelInset = 16;
@@ -60,6 +66,7 @@ constexpr UINT kMenuExit = 104;
 constexpr UINT kMenuMirror = 105;
 constexpr UINT kMenuConnectionGuide = 106;
 constexpr UINT kMenuAutostart = 107;
+constexpr UINT kMenuWifiConnect = 108;
 constexpr UINT kMenuResolutionFirst = 110;   // 110 + index into kResolutions
 constexpr UINT kMenuBitrateFirst = 120;      // 120 + index into kBitrates
 constexpr UINT kMenuOrientationFirst = 130;  // 130 + index into kOrientations
@@ -105,6 +112,7 @@ HFONT g_statusFont = nullptr;
 HBRUSH g_darkBrush = nullptr;
 HBRUSH g_cardBrush = nullptr;
 HBRUSH g_comboListBrush = nullptr;
+HBRUSH g_editBrush = nullptr;
 HWND g_hoverControl = nullptr;
 bool g_mirrorChecked = false;
 bool g_autostartChecked = false;
@@ -112,6 +120,8 @@ RECT g_videoRect{0, 0, 0, 0};
 RECT g_panelRect{0, 0, 0, 0};
 
 std::wstring ExePath();
+std::string Narrow(const std::wstring& text);
+std::wstring TrimText(const std::wstring& text);
 
 HFONT CreateUiFont(int pointSize, int weight);
 void SyncPreviewControls();
@@ -121,6 +131,15 @@ bool ApplyMenuChoice(UINT id);
 HostStatus CurrentStatus() {
     std::lock_guard<std::mutex> lock(g_statusMutex);
     return g_status;
+}
+
+std::wstring TrimText(const std::wstring& text) {
+    const size_t first = text.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) {
+        return {};
+    }
+    const size_t last = text.find_last_not_of(L" \t\r\n");
+    return text.substr(first, last - first + 1);
 }
 
 std::wstring Widen(const std::string& text) {
@@ -238,6 +257,8 @@ constexpr int kCard1Y = 128;
 constexpr int kCard1H = 226;
 constexpr int kCard2Y = 364;
 constexpr int kCard2H = 112;
+constexpr int kCard3Y = 486;
+constexpr int kCard3H = 140;
 
 void FillRoundRect(HDC dc, const RECT& rect, int radius, COLORREF fill, COLORREF border) {
     HPEN pen = CreatePen(PS_SOLID, 1, border);
@@ -324,9 +345,12 @@ void PaintPreview(HWND hwnd) {
     // The status title/detail texts are painted as static children; cards are drawn behind them.
     FillRoundRect(memory, RECT{px + 12, kCard1Y, px + kPanelWidth - 12, kCard1Y + kCard1H}, 10, kCardBg, kCardBorder);
     FillRoundRect(memory, RECT{px + 12, kCard2Y, px + kPanelWidth - 12, kCard2Y + kCard2H}, 10, kCardBg, kCardBorder);
+    FillRoundRect(memory, RECT{px + 12, kCard3Y, px + kPanelWidth - 12, kCard3Y + kCard3H}, 10, kCardBg, kCardBorder);
     DrawUiText(memory, L"画面设置", RECT{px + kPanelInset + 4, kCard1Y + 8, px + kPanelWidth - 20, kCard1Y + 26},
                kAccentBright, g_cardTitleFont);
     DrawUiText(memory, L"连接与系统", RECT{px + kPanelInset + 4, kCard2Y + 8, px + kPanelWidth - 20, kCard2Y + 26},
+               kAccentBright, g_cardTitleFont);
+    DrawUiText(memory, L"同一 Wi-Fi 连接", RECT{px + kPanelInset + 4, kCard3Y + 8, px + kPanelWidth - 20, kCard3Y + 26},
                kAccentBright, g_cardTitleFont);
 
     // Video area: rounded black surface with a subtle border.
@@ -443,7 +467,7 @@ HWND AddPreviewControl(HWND parent, UINT id, const wchar_t* className, const wch
     HWND control = CreateWindowExW(0, className, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, parent,
                                    reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), g_instance, nullptr);
     if (control != nullptr) {
-        if (wcscmp(className, L"COMBOBOX") == 0) {
+        if (wcscmp(className, L"COMBOBOX") == 0 || wcscmp(className, L"EDIT") == 0) {
             SetWindowTheme(control, L"DarkMode_CFD", nullptr);
         }
         if (wcscmp(className, L"BUTTON") == 0 || wcscmp(className, L"COMBOBOX") == 0) {
@@ -486,6 +510,15 @@ void CreatePreviewControls(HWND hwnd) {
     AddPreviewControl(hwnd, kPreviewReconnect, L"BUTTON", L"重新连接手机", BS_OWNERDRAW | WS_TABSTOP);
     AddPreviewControl(hwnd, kPreviewGuide, L"BUTTON", L"连接助手…", BS_OWNERDRAW | WS_TABSTOP);
     AddPreviewControl(hwnd, kPreviewAutostart, L"BUTTON", L"开机自启动", BS_OWNERDRAW | WS_TABSTOP);
+    AddPreviewControl(hwnd, kPreviewWifiHostLabel, L"STATIC", L"手机地址", SS_LEFT);
+    AddPreviewControl(hwnd, kPreviewWifiHost, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP);
+    AddPreviewControl(hwnd, kPreviewWifiTokenLabel, L"STATIC", L"配对码", SS_LEFT);
+    AddPreviewControl(hwnd, kPreviewWifiToken, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP);
+    AddPreviewControl(hwnd, kPreviewWifiConnect, L"BUTTON", L"通过同一 Wi-Fi 连接", BS_OWNERDRAW | WS_TABSTOP);
+    SendMessageW(GetDlgItem(hwnd, kPreviewWifiHost), EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(L"留空自动发现"));
+    SendMessageW(GetDlgItem(hwnd, kPreviewWifiToken), EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(L"8 位配对码"));
     AddPreviewControl(hwnd, kPreviewExit, L"BUTTON", L"退出", BS_OWNERDRAW | WS_TABSTOP);
 
     const wchar_t* resolutionLabels[std::size(kResolutions)];
@@ -537,7 +570,17 @@ void LayoutPreviewControls() {
     place(kPreviewReconnect, kCard2Y + 30, 26);
     place(kPreviewGuide, kCard2Y + 60, 26);
     place(kPreviewAutostart, kCard2Y + 90, 20);
-    place(kPreviewExit, std::max(kCard2Y + kCard2H + 12, height - 46), 30);
+    const int wifiLabelWidth = 58;
+    SetWindowPos(GetDlgItem(g_previewWindow, kPreviewWifiHostLabel), nullptr, cx, kCard3Y + 32, wifiLabelWidth, 24,
+                 SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(g_previewWindow, kPreviewWifiHost), nullptr, cx + wifiLabelWidth, kCard3Y + 32,
+                 cw - wifiLabelWidth, 24, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(g_previewWindow, kPreviewWifiTokenLabel), nullptr, cx, kCard3Y + 64, wifiLabelWidth, 24,
+                 SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(g_previewWindow, kPreviewWifiToken), nullptr, cx + wifiLabelWidth, kCard3Y + 64,
+                 cw - wifiLabelWidth, 24, SWP_NOZORDER);
+    place(kPreviewWifiConnect, kCard3Y + 98, 28);
+    place(kPreviewExit, std::max(kCard3Y + kCard3H + 12, height - 46), 30);
 }
 
 void SyncPreviewControls() {
@@ -564,11 +607,11 @@ void SyncPreviewControls() {
             }
             detail += status.facing == "front" ? L"前置摄像头" : L"后置摄像头";
         }
-        if (status.channel == "tether") {
+        if (status.channel == "tether" || status.channel == "wifi") {
             if (!detail.empty()) {
                 detail += L" · ";
             }
-            detail += L"USB 网络共享";
+            detail += status.channel == "tether" ? L"USB 网络共享" : L"同一 Wi-Fi";
         }
         break;
     case HostStatus::State::NoPhone:
@@ -582,6 +625,23 @@ void SyncPreviewControls() {
         } else if (status.channel == "tether") {
             title = L"正在通过 USB 网络共享连接…";
             detail = L"请在手机上打开 VirCam App";
+        } else if (status.channel == "wifi") {
+            if (status.detail.find("pairing code rejected") != std::string::npos) {
+                title = L"配对码不正确";
+                detail = L"请核对手机 VirCam 界面上的配对码";
+            } else if (status.detail.find("needs the pairing code") != std::string::npos) {
+                title = L"未填写配对码";
+                detail = L"请在预览面板填写手机上的 8 位配对码";
+            } else if (status.detail.find("searching") != std::string::npos) {
+                title = L"正在查找手机…";
+                detail = L"请确保手机开启同一 Wi-Fi 共享并保持 App 在前台";
+            } else if (status.detail.find("no phone found") != std::string::npos) {
+                title = L"同一 Wi-Fi 下未找到手机";
+                detail = L"请确认手机与电脑连同一个 Wi-Fi 且已开启共享";
+            } else {
+                title = L"正在通过同一 Wi-Fi 连接…";
+                detail = L"请开启手机上的同一 Wi-Fi 共享并保持 App 在前台";
+            }
         } else {
             title = L"正在连接手机…";
             detail = Widen(status.detail);
@@ -708,6 +768,7 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         g_darkBrush = CreateSolidBrush(RGB(0x0F, 0x1A, 0x2C));
+        g_editBrush = CreateSolidBrush(RGB(0x0B, 0x14, 0x26));
         g_cardBrush = CreateSolidBrush(kCardBg);
         g_comboListBrush = CreateSolidBrush(RGB(0x16, 0x24, 0x3C));
         CreatePreviewControls(hwnd);
@@ -718,7 +779,7 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
         info->ptMinTrackSize.x = 760;
-        info->ptMinTrackSize.y = 540;
+        info->ptMinTrackSize.y = 720;
         return 0;
     }
     case WM_SIZE:
@@ -746,6 +807,13 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         SetTextColor(dc, id == kPreviewStatus ? kTextPrimary : kTextSecondary);
         return g_cardBrush != nullptr ? reinterpret_cast<LRESULT>(g_cardBrush)
                                        : DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, kTextPrimary);
+        SetBkColor(dc, RGB(0x0B, 0x14, 0x26));
+        return g_editBrush != nullptr ? reinterpret_cast<LRESULT>(g_editBrush)
+                                      : DefWindowProcW(hwnd, message, wParam, lParam);
     }
     case WM_CTLCOLORLISTBOX: {
         HDC dc = reinterpret_cast<HDC>(wParam);
@@ -829,6 +897,25 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
                 InvalidateRect(GetDlgItem(hwnd, kPreviewAutostart), nullptr, FALSE);
                 break;
             }
+            case kPreviewWifiConnect: {
+                wchar_t host[128] = {};
+                wchar_t token[64] = {};
+                GetDlgItemTextW(hwnd, kPreviewWifiHost, host, 128);
+                GetDlgItemTextW(hwnd, kPreviewWifiToken, token, 64);
+                const std::wstring hostText = TrimText(host);
+                const std::wstring tokenText = TrimText(token);
+                if (tokenText.empty()) {
+                    MessageBoxW(hwnd,
+                                L"请先填写配对码。\n配对码显示在手机 VirCam 界面的「同一 WI-FI 共享」卡片中；"
+                                L"手机地址可以留空，会自动在同一 Wi-Fi 下查找手机。",
+                                L"VirCam", MB_ICONINFORMATION | MB_OK);
+                    break;
+                }
+                if (g_engine) {
+                    g_engine->ConnectWifi(Narrow(hostText), Narrow(tokenText));
+                }
+                break;
+            }
             case kPreviewExit:
                 HandleTrayCommand(kMenuExit, hwnd);
                 break;
@@ -851,6 +938,7 @@ LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         if (g_darkBrush) { DeleteObject(g_darkBrush); g_darkBrush = nullptr; }
         if (g_cardBrush) { DeleteObject(g_cardBrush); g_cardBrush = nullptr; }
         if (g_comboListBrush) { DeleteObject(g_comboListBrush); g_comboListBrush = nullptr; }
+        if (g_editBrush) { DeleteObject(g_editBrush); g_editBrush = nullptr; }
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -930,6 +1018,15 @@ void HandleTrayCommand(UINT id, HWND parent) {
     case kMenuConnectionGuide:
         ShowConnectionGuide(g_instance, g_adbPath);
         return;
+    case kMenuWifiConnect: {
+        SetPreviewVisible(true);
+        HWND tokenEdit = GetDlgItem(g_previewWindow, kPreviewWifiToken);
+        if (tokenEdit != nullptr) {
+            SetFocus(tokenEdit);
+            SendMessageW(tokenEdit, EM_SETSEL, 0, -1);
+        }
+        return;
+    }
     case kMenuAutostart: {
         const bool enable = !IsAutostartEnabled();
         if (!SetAutostart(enable, ExePath())) {
@@ -995,6 +1092,7 @@ void ShowTrayMenu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuReconnect, L"重新连接手机");
     AppendMenuW(menu, MF_STRING, kMenuConnectionGuide, L"连接助手…");
+    AppendMenuW(menu, MF_STRING, kMenuWifiConnect, L"同一 Wi-Fi 连接…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (IsAutostartEnabled() ? MF_CHECKED : 0), kMenuAutostart, L"开机自启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1149,11 +1247,17 @@ void ApplyCommandLine(HostOptions& options) {
                 options.transport = Transport::Adb;
             } else if (value == L"tether") {
                 options.transport = Transport::Tether;
+            } else if (value == L"wifi") {
+                options.transport = Transport::Wifi;
             } else {
                 options.transport = Transport::Auto;
             }
         } else if (wcscmp(arguments[i], L"--tether-host") == 0) {
             options.tetherHost = Narrow(arguments[++i]);
+        } else if (wcscmp(arguments[i], L"--wifi-host") == 0) {
+            options.wifiHost = Narrow(arguments[++i]);
+        } else if (wcscmp(arguments[i], L"--wifi-token") == 0) {
+            options.wifiToken = Narrow(arguments[++i]);
         }
     }
     LocalFree(arguments);
@@ -1210,7 +1314,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     previewClass.lpszClassName = L"VirCamPreviewWnd";
     RegisterClassW(&previewClass);
     g_previewWindow = CreateWindowExW(WS_EX_APPWINDOW, L"VirCamPreviewWnd", L"VirCam 预览", WS_OVERLAPPEDWINDOW,
-                                      CW_USEDEFAULT, CW_USEDEFAULT, 1000, 600, nullptr, nullptr, instance, nullptr);
+                                      CW_USEDEFAULT, CW_USEDEFAULT, 1000, 760, nullptr, nullptr, instance, nullptr);
 
     AddTrayIcon();
 

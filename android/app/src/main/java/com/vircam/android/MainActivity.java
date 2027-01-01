@@ -38,6 +38,10 @@ public final class MainActivity extends Activity implements StreamServer.Listene
     private TextView statusTitle;
     private TextView statusDetail;
     private TextView statusPill;
+    private TextView wifiState;
+    private TextView wifiAddress;
+    private TextView wifiToken;
+    private Button wifiButton;
     private ScrollView logScroll;
 
     @Override
@@ -50,6 +54,10 @@ public final class MainActivity extends Activity implements StreamServer.Listene
         statusDetail = findViewById(R.id.status_detail);
         statusPill = findViewById(R.id.status_pill);
         logScroll = findViewById(R.id.log_scroll);
+        wifiState = findViewById(R.id.wifi_state);
+        wifiAddress = findViewById(R.id.wifi_address);
+        wifiToken = findViewById(R.id.wifi_token);
+        wifiButton = findViewById(R.id.wifi_toggle);
         showState(Phase.STARTING, R.string.status_starting_title, R.string.status_starting_detail,
                 R.string.pill_starting, R.drawable.bg_pill_neutral, R.color.text_secondary);
 
@@ -61,12 +69,47 @@ public final class MainActivity extends Activity implements StreamServer.Listene
             StreamService.stop(this);
             finish();
         });
+
+        wifiButton.setOnClickListener(view -> toggleWifiSharing());
+        refreshWifiCard();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        refreshWifiCard();
         ensureService();
+    }
+
+    private void toggleWifiSharing() {
+        boolean next = !WifiSharing.isEnabled(this);
+        WifiSharing.setEnabled(this, next);
+        if (next) {
+            WifiSharing.token(this); // make sure a pairing code exists once sharing is on
+        }
+        StreamService.setWifiSharing(this, next);
+        refreshWifiCard();
+    }
+
+    private void refreshWifiCard() {
+        if (wifiState == null) {
+            return;
+        }
+        boolean enabled = WifiSharing.isEnabled(this);
+        wifiState.setText(enabled ? R.string.wifi_state_on : R.string.wifi_state_off);
+        wifiState.setTextColor(getColor(enabled ? R.color.accent_bright : R.color.text_muted));
+        wifiButton.setText(enabled ? R.string.wifi_disable : R.string.wifi_enable);
+        if (enabled) {
+            String address = WifiSharing.localAddress();
+            wifiAddress.setText(address == null
+                    ? getString(R.string.wifi_no_network)
+                    : getString(R.string.wifi_address, address, WifiSharing.PORT));
+            wifiToken.setText(getString(R.string.wifi_token, WifiSharing.token(this)));
+            wifiToken.setVisibility(View.VISIBLE);
+        } else {
+            wifiAddress.setText(R.string.wifi_address_off);
+            wifiToken.setVisibility(View.GONE);
+        }
     }
 
     @Override
@@ -122,6 +165,9 @@ public final class MainActivity extends Activity implements StreamServer.Listene
         runOnUiThread(() -> {
             appendLog(status); // the service already logs every status line
             updateFromStatus(status);
+            if (status.startsWith("正在监听")) {
+                refreshWifiCard();
+            }
         });
     }
 

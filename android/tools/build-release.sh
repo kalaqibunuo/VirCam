@@ -8,8 +8,8 @@
 #   VIRCAM_KEYSTORE_PASS  keystore password (required)
 #   VIRCAM_KEY_ALIAS      key alias (default: vircam)
 #   VIRCAM_KEY_PASS       key password (default: same as VIRCAM_KEYSTORE_PASS)
-#   VIRCAM_VERSION_NAME   versionName (default: 0.1.0)
-#   VIRCAM_VERSION_CODE   versionCode (default: 1)
+#   VIRCAM_VERSION_NAME   versionName (default: 0.1.1)
+#   VIRCAM_VERSION_CODE   versionCode (default: 2)
 #
 # Output: android/app/build/release/vircam-release.apk
 set -euo pipefail
@@ -28,8 +28,8 @@ KEYSTORE="${VIRCAM_KEYSTORE:-$PROJECT_DIR/keystore/vircam-release.jks}"
 STORE_PASS="${VIRCAM_KEYSTORE_PASS:-}"
 ALIAS="${VIRCAM_KEY_ALIAS:-vircam}"
 KEY_PASS="${VIRCAM_KEY_PASS:-$STORE_PASS}"
-VERSION_NAME="${VIRCAM_VERSION_NAME:-0.1.0}"
-VERSION_CODE="${VIRCAM_VERSION_CODE:-1}"
+VERSION_NAME="${VIRCAM_VERSION_NAME:-0.1.1}"
+VERSION_CODE="${VIRCAM_VERSION_CODE:-2}"
 
 if [ -z "$STORE_PASS" ]; then
     echo "VIRCAM_KEYSTORE_PASS is required for a release build." >&2

@@ -13,6 +13,10 @@ namespace protocol {
 constexpr uint32_t kMagic = 0x56435631; // "VCV1"
 constexpr char kSocketName[] = "vircam";
 constexpr uint16_t kTetherPort = 17397; // TCP port on the phone's USB tethering interface
+constexpr uint16_t kWifiPort = 17398;   // TCP port on the phone's Wi-Fi interface (same-Wi-Fi sharing, token required)
+constexpr uint16_t kWifiDiscoveryPort = 17399; // UDP port answering LAN discovery broadcasts while Wi-Fi sharing is on
+constexpr char kWifiDiscoveryRequest[] = "VIRCAM_DISCOVER";
+constexpr char kWifiDiscoveryReply[] = "VIRCAM1";
 
 enum class PacketType : uint8_t {
     VideoConfig = 0, // H.264 parameter sets (Annex B), no picture

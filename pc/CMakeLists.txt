@@ -14,6 +14,7 @@ add_library(vircam_core STATIC
     core/adb.cpp
     core/autostart.cpp
     core/socket.cpp
+    core/lan.cpp
     core/tether.cpp
     core/h264_decoder_mf.cpp
     core/frame_hub.cpp

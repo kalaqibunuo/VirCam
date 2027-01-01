@@ -3,6 +3,8 @@ package com.vircam.android;
 import android.content.Context;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.util.Log;
 
 import org.json.JSONException;
@@ -14,6 +16,8 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -37,7 +41,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   <li>an abstract Unix socket (reached from the PC through
  *       {@code adb forward tcp:<port> localabstract:<name>}), and</li>
  *   <li>a TCP port bound to the USB tethering network interface of the phone (M4 fallback when
- *       USB debugging / adb is unavailable; the PC connects to the phone's address on that link).</li>
+ *       USB debugging / adb is unavailable; the PC connects to the phone's address on that link),</li>
+ *   <li>a TCP port bound to the phone's Wi-Fi (or Wi-Fi hotspot) interface, only while the user
+ *       enabled "同一 Wi-Fi 共享" in the app; the PC must authenticate with the pairing token first.</li>
  * </ul>
  *
  * <p>Wire format (little-endian), shared with {@code pc/common/protocol.h}: every packet is
@@ -79,17 +85,25 @@ final class StreamServer implements Runnable {
     private volatile Settings settings;
     private volatile LocalServerSocket serverSocket;
     private volatile ServerSocket tetherSocket;
+    private volatile ServerSocket wifiSocket;
+    private volatile DatagramSocket discoverySocket;
     private volatile CameraEncoder encoder;
     private volatile boolean stopped;
+    private volatile boolean wifiEnabled;
     private final AtomicBoolean sessionActive = new AtomicBoolean(false);
+    private WifiManager.WifiLock wifiLock;
+    private WifiManager.MulticastLock multicastLock;
     private Thread thread;
     private Thread tetherThread;
+    private Thread wifiThread;
+    private Thread discoveryThread;
 
     StreamServer(Context context, String socketName, Listener listener) {
         this.context = context;
         this.socketName = socketName;
         this.listener = listener;
         settings = Settings.load(context);
+        wifiEnabled = WifiSharing.isEnabled(context);
     }
 
     void start() {
@@ -98,18 +112,41 @@ final class StreamServer implements Runnable {
         tetherThread = new Thread(this::tetherLoop, "vircam-tether");
         tetherThread.setDaemon(true);
         tetherThread.start();
+        wifiThread = new Thread(this::wifiLoop, "vircam-wifi");
+        wifiThread.setDaemon(true);
+        wifiThread.start();
+        discoveryThread = new Thread(this::discoveryLoop, "vircam-discovery");
+        discoveryThread.setDaemon(true);
+        discoveryThread.start();
     }
 
     void stop() {
         stopped = true;
+        wifiEnabled = false;
         closeQuietly(serverSocket); // unblocks accept()
         closeQuietly(tetherSocket);
+        closeQuietly(wifiSocket);
+        closeQuietly(discoverySocket);
         CameraEncoder current = encoder;
         if (current != null) {
             current.close();
         }
         joinQuietly(thread);
         joinQuietly(tetherThread);
+        joinQuietly(wifiThread);
+        joinQuietly(discoveryThread);
+        releaseWifiLock();
+    }
+
+    /** Turns the same-Wi-Fi transport on or off (remembered across app restarts). */
+    void setWifiEnabled(boolean enabled) {
+        WifiSharing.setEnabled(context, enabled);
+        wifiEnabled = enabled;
+        if (enabled) {
+            WifiSharing.token(context); // make sure the pairing code shown to the user exists
+        } else {
+            closeQuietly(wifiSocket);
+        }
     }
 
     private static void joinQuietly(Thread target) {
@@ -178,20 +215,20 @@ final class StreamServer implements Runnable {
         closeQuietly(serverSocket);
     }
 
-    /** The phone's USB tethering interface currently up (rndis0 / usb0 / ncm0). */
-    private static final class TetherTarget {
+    /** A network interface the phone can serve the stream on (USB tethering or Wi-Fi). */
+    private static final class InterfaceTarget {
         final String name;
         final int index;
         final InetAddress address;
 
-        TetherTarget(String name, int index, InetAddress address) {
+        InterfaceTarget(String name, int index, InetAddress address) {
             this.name = name;
             this.index = index;
             this.address = address;
         }
 
         /** Same check as address equals, but interface recreation (new ifindex) also counts as different. */
-        boolean sameAs(TetherTarget other) {
+        boolean sameAs(InterfaceTarget other) {
             return other != null && index == other.index && name.equals(other.name)
                     && address.equals(other.address);
         }
@@ -211,9 +248,9 @@ final class StreamServer implements Runnable {
      */
     private void tetherLoop() {
         ServerSocket socket = null;
-        TetherTarget bound = null;
+        InterfaceTarget bound = null;
         while (!stopped) {
-            final TetherTarget desired = findTetherTarget();
+            final InterfaceTarget desired = findInterfaceTarget(false);
             final boolean rebind = desired == null || bound == null || !bound.sameAs(desired);
             if (rebind) {
                 if (socket != null) {
@@ -264,8 +301,11 @@ final class StreamServer implements Runnable {
         tetherSocket = null;
     }
 
-    /** The phone's IPv4 address on a USB tethering interface, or null when none is up. */
-    private static TetherTarget findTetherTarget() {
+    /**
+     * The phone's IPv4 address on the USB tethering interface (rndis0/usb0/ncm0) or on its Wi-Fi
+     * / hotspot interface (wlan0, wifi*, swlan*, ap*), or null when none is up.
+     */
+    private static InterfaceTarget findInterfaceTarget(boolean wifi) {
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
             while (interfaces != null && interfaces.hasMoreElements()) {
@@ -274,14 +314,21 @@ final class StreamServer implements Runnable {
                     continue;
                 }
                 String name = iface.getName().toLowerCase(Locale.ROOT);
-                // Android exposes USB tethering as rndis0 / usb0 / ncm0 depending on the gadget.
-                if (!name.startsWith("rndis") && !name.startsWith("usb") && !name.startsWith("ncm")) {
-                    continue;
+                if (wifi) {
+                    if (!name.startsWith("wlan") && !name.startsWith("wifi")
+                            && !name.startsWith("swlan") && !name.startsWith("ap")) {
+                        continue;
+                    }
+                } else {
+                    // Android exposes USB tethering as rndis0 / usb0 / ncm0 depending on the gadget.
+                    if (!name.startsWith("rndis") && !name.startsWith("usb") && !name.startsWith("ncm")) {
+                        continue;
+                    }
                 }
                 for (Enumeration<InetAddress> addresses = iface.getInetAddresses(); addresses.hasMoreElements(); ) {
                     InetAddress address = addresses.nextElement();
                     if (address instanceof Inet4Address) {
-                        return new TetherTarget(name, iface.getIndex(), address);
+                        return new InterfaceTarget(name, iface.getIndex(), address);
                     }
                 }
             }
@@ -289,6 +336,223 @@ final class StreamServer implements Runnable {
             Log.i(TAG, "cannot list network interfaces: " + e);
         }
         return null;
+    }
+
+    /**
+     * Optional same-Wi-Fi transport: listens on the Wi-Fi interface while the user enabled
+     * sharing, requires the pairing token before starting a session, and holds a Wi-Fi performance
+     * lock so the radio does not drop to power save while serving. Like the tether loop, the accept
+     * timeout doubles as the interface poll so Wi-Fi changes (or switching sharing off) rebind it.
+     */
+    private void wifiLoop() {
+        ServerSocket socket = null;
+        InterfaceTarget bound = null;
+        while (!stopped) {
+            final boolean enabled = wifiEnabled;
+            if (enabled) {
+                acquireWifiLock();
+            } else {
+                releaseWifiLock();
+            }
+            final InterfaceTarget desired = enabled ? findInterfaceTarget(true) : null;
+            final boolean rebind = desired == null || bound == null || !bound.sameAs(desired);
+            if (rebind) {
+                if (socket != null) {
+                    closeQuietly(socket);
+                    socket = null;
+                    wifiSocket = null;
+                    bound = null;
+                }
+                if (desired != null) {
+                    try {
+                        ServerSocket candidate = new ServerSocket();
+                        candidate.setReuseAddress(true);
+                        candidate.bind(new InetSocketAddress(desired.address, WifiSharing.PORT));
+                        candidate.setSoTimeout(1000);
+                        socket = candidate;
+                        wifiSocket = candidate;
+                        bound = desired;
+                        listener.onStatus("正在监听同一 Wi-Fi " + desired.address.getHostAddress() + ":"
+                                + WifiSharing.PORT + "（等待电脑连接）");
+                    } catch (IOException e) {
+                        Log.i(TAG, "wifi bind failed: " + e);
+                        listener.onStatus("无法监听同一 Wi-Fi 端口 " + WifiSharing.PORT + "：" + e);
+                    }
+                }
+            }
+            if (socket == null) {
+                sleepQuietly(1000);
+                continue;
+            }
+            try {
+                Socket client = socket.accept();
+                client.setTcpNoDelay(true);
+                handleWifiClient(client);
+            } catch (SocketTimeoutException e) {
+                // re-check the sharing switch and interface in the loop
+            } catch (IOException e) {
+                if (stopped) {
+                    break;
+                }
+                closeQuietly(socket);
+                socket = null;
+                wifiSocket = null;
+                bound = null;
+                sleepQuietly(500);
+            }
+        }
+        closeQuietly(socket);
+        wifiSocket = null;
+        releaseWifiLock();
+    }
+
+    private void handleWifiClient(Socket client) {
+        try {
+            client.setSoTimeout(5000);
+            InputStream input = new BufferedInputStream(client.getInputStream());
+            if (!authorize(input)) {
+                listener.onStatus("已拒绝同一 Wi-Fi 连接：配对码不正确");
+                try {
+                    PacketSink sink = new PacketSink(new BufferedOutputStream(client.getOutputStream()));
+                    sink.writeText(TYPE_CONTROL, "{\"event\":\"auth\",\"ok\":false}");
+                } catch (IOException ignored) {
+                    // client went away
+                }
+                sleepQuietly(400);
+                closeQuietly(client);
+                return;
+            }
+            client.setSoTimeout(0);
+            handleSession(input, client.getOutputStream(), client, "同一 Wi-Fi");
+        } catch (IOException e) {
+            closeQuietly(client);
+        }
+    }
+
+    /** Reads the PC's auth control packet from the start of a Wi-Fi connection. */
+    private boolean authorize(InputStream input) {
+        byte[] header = new byte[HEADER_SIZE];
+        try {
+            readFully(input, header, HEADER_SIZE);
+            ByteBuffer fields = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+            if (fields.getInt() != MAGIC) {
+                return false;
+            }
+            int length = fields.getInt();
+            fields.getLong();
+            int type = fields.get() & 0xFF;
+            fields.get();
+            if (length < 0 || length > 4096 || type != TYPE_CONTROL) {
+                return false;
+            }
+            byte[] payload = new byte[length];
+            readFully(input, payload, length);
+            JSONObject command = new JSONObject(new String(payload, StandardCharsets.UTF_8));
+            if (!"auth".equals(command.optString("cmd"))) {
+                return false;
+            }
+            String token = command.optString("token", "").trim().toUpperCase(Locale.ROOT);
+            return token.equals(WifiSharing.token(context));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void acquireWifiLock() {
+        if (wifiLock != null) {
+            return;
+        }
+        try {
+            WifiManager wifi = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wifi == null) {
+                return;
+            }
+            int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            WifiManager.WifiLock lock = wifi.createWifiLock(mode, "VirCam:wifi");
+            lock.setReferenceCounted(false);
+            lock.acquire();
+            wifiLock = lock;
+            // Broadcast discovery packets are dropped by the Wi-Fi chip's power save filter without this.
+            WifiManager.MulticastLock multicast = wifi.createMulticastLock("VirCam:wifi-discovery");
+            multicast.setReferenceCounted(false);
+            multicast.acquire();
+            multicastLock = multicast;
+        } catch (RuntimeException e) {
+            Log.i(TAG, "wifi lock unavailable: " + e);
+        }
+    }
+
+    private void releaseWifiLock() {
+        WifiManager.WifiLock lock = wifiLock;
+        wifiLock = null;
+        if (lock != null) {
+            try {
+                lock.release();
+            } catch (RuntimeException ignored) {
+                // already released
+            }
+        }
+        WifiManager.MulticastLock multicast = multicastLock;
+        multicastLock = null;
+        if (multicast != null) {
+            try {
+                multicast.release();
+            } catch (RuntimeException ignored) {
+                // already released
+            }
+        }
+    }
+
+    /**
+     * Answers LAN discovery broadcasts while same-Wi-Fi sharing is enabled, so the PC can find the
+     * phone's address from the pairing code alone. Only the request magic is answered; the camera
+     * stream still requires the pairing token.
+     */
+    private void discoveryLoop() {
+        byte[] buffer = new byte[256];
+        try {
+            DatagramSocket socket = new DatagramSocket(null);
+            socket.setReuseAddress(true);
+            socket.setBroadcast(true);
+            socket.bind(new InetSocketAddress(WifiSharing.DISCOVERY_PORT));
+            socket.setSoTimeout(1000);
+            discoverySocket = socket;
+            while (!stopped) {
+                DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                try {
+                    socket.receive(packet);
+                } catch (SocketTimeoutException e) {
+                    continue;
+                } catch (IOException e) {
+                    if (stopped) {
+                        break;
+                    }
+                    Log.i(TAG, "discovery receive failed: " + e);
+                    sleepQuietly(500);
+                    continue;
+                }
+                String text = new String(packet.getData(), packet.getOffset(), packet.getLength(),
+                        StandardCharsets.UTF_8).trim();
+                if (!wifiEnabled || !WifiSharing.DISCOVERY_REQUEST.equals(text)) {
+                    continue;
+                }
+                if (findInterfaceTarget(true) == null) {
+                    continue; // not on Wi-Fi right now
+                }
+                try {
+                    byte[] reply = WifiSharing.DISCOVERY_REPLY.getBytes(StandardCharsets.UTF_8);
+                    socket.send(new DatagramPacket(reply, reply.length, packet.getAddress(), packet.getPort()));
+                } catch (IOException e) {
+                    Log.i(TAG, "discovery reply failed: " + e);
+                }
+            }
+        } catch (IOException e) {
+            Log.i(TAG, "discovery socket unavailable: " + e);
+        } finally {
+            closeQuietly(discoverySocket);
+            discoverySocket = null;
+        }
     }
 
     private void handleSession(InputStream input, OutputStream output, Closeable transport, String channel) {
@@ -307,7 +571,9 @@ final class StreamServer implements Runnable {
             listener.onClient(false);
             String listening = "USB 网络共享".equals(channel)
                     ? "正在监听 USB 网络共享端口 " + TETHER_PORT
-                    : "正在监听 localabstract:" + socketName;
+                    : "同一 Wi-Fi".equals(channel)
+                            ? "正在监听同一 Wi-Fi 端口 " + WifiSharing.PORT
+                            : "正在监听 localabstract:" + socketName;
             listener.onStatus("电脑已断开（" + listening + "）");
         }
     }
