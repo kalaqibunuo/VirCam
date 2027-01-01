@@ -8,6 +8,7 @@
 #include <shellapi.h>
 
 #include "core/adb.h"
+#include "core/tether.h"
 #include "tray/tray_resources.h"
 
 namespace vircam {
@@ -47,7 +48,8 @@ bool FileExists(const std::string& path) {
 
 std::wstring DescribeDevices(const std::vector<AdbDevice>& devices) {
     if (devices.empty()) {
-        return L"未检测到手机。\n请确认数据线支持数据传输、手机已开启 USB 调试，并在通知栏把 USB 连接方式设为“传输文件”。";
+        return L"未检测到手机。\n请确认数据线支持数据传输、手机已开启 USB 调试，并在通知栏把 USB 连接方式设为“传输文件”；"
+               L"无法使用 USB 调试时，可在手机上开启“USB 网络共享”并打开 VirCam App，电脑会自动通过它连接。";
     }
     bool authorized = false;
     std::wstring model;
@@ -86,19 +88,29 @@ std::wstring DescribeDevices(const std::vector<AdbDevice>& devices) {
 void RefreshStatus(HWND hwnd) {
     SetDlgItemTextW(hwnd, IDC_GUIDE_STATUS, L"正在检测手机连接…");
     UpdateWindow(hwnd);
+    const bool tether = HasTetherAdapter();
     if (!FileExists(g_adbPath)) {
-        SetDlgItemTextW(hwnd, IDC_GUIDE_STATUS,
-                        (L"未找到 adb.exe：\n" + Utf8ToWide(g_adbPath) + L"\n请重新安装 VirCam。").c_str());
+        std::wstring text = L"未找到 adb.exe：\n" + Utf8ToWide(g_adbPath) + L"\n请重新安装 VirCam。";
+        if (tether) {
+            text += L"\n已检测到 USB 网络共享，VirCam 仍可通过它连接（需在手机上打开 App）。";
+        }
+        SetDlgItemTextW(hwnd, IDC_GUIDE_STATUS, text.c_str());
         return;
     }
     Adb adb(g_adbPath);
     const std::string version = adb.Run({"version"}, 3000);
     if (version.find("Android Debug Bridge") == std::string::npos) {
-        SetDlgItemTextW(hwnd, IDC_GUIDE_STATUS,
-                        L"无法运行 adb.exe。\n请确认安装目录中的 AdbWinApi.dll 和 AdbWinUsbApi.dll 完整，或重新安装 VirCam。");
+        std::wstring text = L"无法运行 adb.exe。\n请确认安装目录中的 AdbWinApi.dll 和 AdbWinUsbApi.dll 完整，或重新安装 VirCam。";
+        if (tether) {
+            text += L"\n已检测到 USB 网络共享，VirCam 仍可通过它连接（需在手机上打开 App）。";
+        }
+        SetDlgItemTextW(hwnd, IDC_GUIDE_STATUS, text.c_str());
         return;
     }
-    const std::wstring text = DescribeDevices(adb.Devices(5000));
+    std::wstring text = DescribeDevices(adb.Devices(5000));
+    if (tether) {
+        text += L"\n已检测到 USB 网络共享，VirCam 会自动通过它连接（需在手机上打开 VirCam App）。";
+    }
     SetDlgItemTextW(hwnd, IDC_GUIDE_STATUS, text.c_str());
 }
 

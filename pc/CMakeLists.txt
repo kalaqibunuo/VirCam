@@ -14,6 +14,7 @@ add_library(vircam_core STATIC
     core/adb.cpp
     core/autostart.cpp
     core/socket.cpp
+    core/tether.cpp
     core/h264_decoder_mf.cpp
     core/frame_hub.cpp
     core/host_engine.cpp
@@ -22,7 +23,7 @@ add_library(vircam_core STATIC
     core/color_convert.cpp)
 target_compile_definitions(vircam_core PRIVATE ${VIRCAM_DEFS})
 target_include_directories(vircam_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(vircam_core PUBLIC ws2_32 advapi32 mfplat mf ole32 wmcodecdspuuid mfsensorgroup)
+target_link_libraries(vircam_core PUBLIC ws2_32 iphlpapi advapi32 mfplat mf ole32 wmcodecdspuuid mfsensorgroup)
 
 # ---- MF virtual camera media source (loaded into the Frame Server service and into reader apps) ----
 add_library(vircam_source SHARED

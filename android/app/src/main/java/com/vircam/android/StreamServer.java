@@ -13,14 +13,32 @@ import java.io.BufferedOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Accepts one client at a time on an abstract Unix socket (reached from the PC through
- * {@code adb forward tcp:<port> localabstract:<name>}) and streams the camera to it.
+ * Accepts one client at a time and streams the camera to it. Two transports are offered, both
+ * speaking the same wire protocol:
+ *
+ * <ul>
+ *   <li>an abstract Unix socket (reached from the PC through
+ *       {@code adb forward tcp:<port> localabstract:<name>}), and</li>
+ *   <li>a TCP port bound to the USB tethering network interface of the phone (M4 fallback when
+ *       USB debugging / adb is unavailable; the PC connects to the phone's address on that link).</li>
+ * </ul>
  *
  * <p>Wire format (little-endian), shared with {@code pc/common/protocol.h}: every packet is
  * {@code u32 magic 'VCV1' | u32 payload length | i64 timestamp (microseconds) | u8 type | u8 flags | u16 reserved}
@@ -41,6 +59,8 @@ final class StreamServer implements Runnable {
     static final int COLOR_FULL_RANGE = 1;
     static final int COLOR_BT709 = 2;
     static final String DEFAULT_SOCKET_NAME = "vircam";
+    /** TCP port on the USB tethering interface; same value as vircam::protocol::kTetherPort on the PC. */
+    static final int TETHER_PORT = 17397;
 
     interface Listener {
         void onStatus(String status);
@@ -57,10 +77,13 @@ final class StreamServer implements Runnable {
     private final Listener listener;
 
     private volatile Settings settings;
-    private LocalServerSocket serverSocket;
+    private volatile LocalServerSocket serverSocket;
+    private volatile ServerSocket tetherSocket;
     private volatile CameraEncoder encoder;
     private volatile boolean stopped;
+    private final AtomicBoolean sessionActive = new AtomicBoolean(false);
     private Thread thread;
+    private Thread tetherThread;
 
     StreamServer(Context context, String socketName, Listener listener) {
         this.context = context;
@@ -72,21 +95,31 @@ final class StreamServer implements Runnable {
     void start() {
         thread = new Thread(this, "vircam-server");
         thread.start();
+        tetherThread = new Thread(this::tetherLoop, "vircam-tether");
+        tetherThread.setDaemon(true);
+        tetherThread.start();
     }
 
     void stop() {
         stopped = true;
         closeQuietly(serverSocket); // unblocks accept()
+        closeQuietly(tetherSocket);
         CameraEncoder current = encoder;
         if (current != null) {
             current.close();
         }
-        if (thread != null) {
-            try {
-                thread.join(2000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+        joinQuietly(thread);
+        joinQuietly(tetherThread);
+    }
+
+    private static void joinQuietly(Thread target) {
+        if (target == null) {
+            return;
+        }
+        try {
+            target.join(2000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -136,25 +169,154 @@ final class StreamServer implements Runnable {
             } catch (IOException e) {
                 break; // closed by stop(), or a transient accept failure
             }
-            listener.onClient(true);
             try {
-                serve(client);
-            } catch (Exception e) {
-                Log.i(TAG, "session ended: " + e);
-            } finally {
+                handleSession(client.getInputStream(), client.getOutputStream(), client, "USB 调试");
+            } catch (IOException e) {
                 closeQuietly(client);
-                listener.onClient(false);
-                listener.onStatus("电脑已断开（正在监听 localabstract:" + socketName + "）");
             }
         }
         closeQuietly(serverSocket);
     }
 
-    private void serve(LocalSocket client) throws Exception {
-        listener.onStatus("电脑已连接");
+    /** The phone's USB tethering interface currently up (rndis0 / usb0 / ncm0). */
+    private static final class TetherTarget {
+        final String name;
+        final int index;
+        final InetAddress address;
+
+        TetherTarget(String name, int index, InetAddress address) {
+            this.name = name;
+            this.index = index;
+            this.address = address;
+        }
+
+        /** Same check as address equals, but interface recreation (new ifindex) also counts as different. */
+        boolean sameAs(TetherTarget other) {
+            return other != null && index == other.index && name.equals(other.name)
+                    && address.equals(other.address);
+        }
+    }
+
+    /**
+     * Serves the USB tethering transport: binds a TCP listener to the phone's address on the USB
+     * tethering interface (rndis0/usb0/ncm0) whenever one is present. Only that interface is used,
+     * so the port is never exposed on Wi-Fi or mobile networks; the link is point to point with
+     * the PC at the other end.
+     *
+     * <p>The accept timeout doubles as the interface poll: the address and interface index are
+     * re-checked every second and the listener is rebuilt whenever USB tethering is switched off,
+     * changes address, or comes back as a new interface instance (a new ifindex invalidates a
+     * listener bound to the old one). When the process is frozen in the background while idle the
+     * loop simply resumes once the app is unfrozen and rebinds then.
+     */
+    private void tetherLoop() {
+        ServerSocket socket = null;
+        TetherTarget bound = null;
+        while (!stopped) {
+            final TetherTarget desired = findTetherTarget();
+            final boolean rebind = desired == null || bound == null || !bound.sameAs(desired);
+            if (rebind) {
+                if (socket != null) {
+                    closeQuietly(socket);
+                    socket = null;
+                    tetherSocket = null;
+                    bound = null;
+                }
+                if (desired != null) {
+                    try {
+                        ServerSocket candidate = new ServerSocket();
+                        candidate.setReuseAddress(true);
+                        candidate.bind(new InetSocketAddress(desired.address, TETHER_PORT));
+                        candidate.setSoTimeout(1000);
+                        socket = candidate;
+                        tetherSocket = candidate;
+                        bound = desired;
+                        listener.onStatus("正在监听 USB 网络共享 " + desired.address.getHostAddress() + ":"
+                                + TETHER_PORT + "（等待电脑连接）");
+                    } catch (IOException e) {
+                        Log.i(TAG, "tether bind failed: " + e);
+                        listener.onStatus("无法监听 USB 网络共享端口 " + TETHER_PORT + "：" + e);
+                    }
+                }
+            }
+            if (socket == null) {
+                sleepQuietly(1000);
+                continue;
+            }
+            try {
+                Socket client = socket.accept();
+                client.setTcpNoDelay(true);
+                handleSession(client.getInputStream(), client.getOutputStream(), client, "USB 网络共享");
+            } catch (SocketTimeoutException e) {
+                // already handled above
+            } catch (IOException e) {
+                if (stopped) {
+                    break;
+                }
+                closeQuietly(socket);
+                socket = null;
+                tetherSocket = null;
+                bound = null;
+                sleepQuietly(500);
+            }
+        }
+        closeQuietly(socket);
+        tetherSocket = null;
+    }
+
+    /** The phone's IPv4 address on a USB tethering interface, or null when none is up. */
+    private static TetherTarget findTetherTarget() {
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface iface = interfaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) {
+                    continue;
+                }
+                String name = iface.getName().toLowerCase(Locale.ROOT);
+                // Android exposes USB tethering as rndis0 / usb0 / ncm0 depending on the gadget.
+                if (!name.startsWith("rndis") && !name.startsWith("usb") && !name.startsWith("ncm")) {
+                    continue;
+                }
+                for (Enumeration<InetAddress> addresses = iface.getInetAddresses(); addresses.hasMoreElements(); ) {
+                    InetAddress address = addresses.nextElement();
+                    if (address instanceof Inet4Address) {
+                        return new TetherTarget(name, iface.getIndex(), address);
+                    }
+                }
+            }
+        } catch (SocketException e) {
+            Log.i(TAG, "cannot list network interfaces: " + e);
+        }
+        return null;
+    }
+
+    private void handleSession(InputStream input, OutputStream output, Closeable transport, String channel) {
+        if (!sessionActive.compareAndSet(false, true)) {
+            closeQuietly(transport);
+            return;
+        }
+        listener.onClient(true);
+        try {
+            serve(input, output, channel);
+        } catch (Exception e) {
+            Log.i(TAG, "session ended: " + e);
+        } finally {
+            closeQuietly(transport);
+            sessionActive.set(false);
+            listener.onClient(false);
+            String listening = "USB 网络共享".equals(channel)
+                    ? "正在监听 USB 网络共享端口 " + TETHER_PORT
+                    : "正在监听 localabstract:" + socketName;
+            listener.onStatus("电脑已断开（" + listening + "）");
+        }
+    }
+
+    private void serve(InputStream input, OutputStream output, String channel) throws Exception {
+        listener.onStatus("电脑已连接（" + channel + "）");
         AtomicBoolean clientClosed = new AtomicBoolean(false);
-        PacketSink sink = new PacketSink(new BufferedOutputStream(client.getOutputStream(), 256 * 1024));
-        InputStream commands = new BufferedInputStream(client.getInputStream());
+        PacketSink sink = new PacketSink(new BufferedOutputStream(output, 256 * 1024));
+        InputStream commands = new BufferedInputStream(input);
         Thread reader = new Thread(() -> {
             try {
                 readCommands(commands, sink, clientClosed);
@@ -247,6 +409,14 @@ final class StreamServer implements Runnable {
                 throw new IOException("client closed the connection");
             }
             offset += read;
+        }
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

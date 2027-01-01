@@ -1,7 +1,7 @@
 // VirCam tray app: a notification-area icon that runs the HostEngine in the background, plus a
 // preview window showing the phone camera picture. Left click (or the menu) toggles the preview.
 //
-//   vircam_tray [--adb <adb.exe>] [--preview]
+//   vircam_tray [--adb <adb.exe>] [--channel auto|adb|tether] [--tether-host <ip>] [--preview]
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -142,7 +142,7 @@ std::wstring BuildTooltip(const HostStatus& s) {
         text += L" — 正在启动…";
         break;
     case HostStatus::State::NoPhone:
-        text += L" — 等待手机（连接 USB 并允许 USB 调试）";
+        text += L" — 等待手机（USB 调试或 USB 网络共享）";
         break;
     case HostStatus::State::Connecting:
         text += L" — 正在连接手机…";
@@ -557,17 +557,31 @@ void SyncPreviewControls() {
         title = buffer;
         if (!status.device.empty()) {
             detail = Widen(status.device);
-            detail += status.facing == "front" ? L" · 前置摄像头" : L" · 后置摄像头";
+        }
+        if (!status.facing.empty()) {
+            if (!detail.empty()) {
+                detail += L" · ";
+            }
+            detail += status.facing == "front" ? L"前置摄像头" : L"后置摄像头";
+        }
+        if (status.channel == "tether") {
+            if (!detail.empty()) {
+                detail += L" · ";
+            }
+            detail += L"USB 网络共享";
         }
         break;
     case HostStatus::State::NoPhone:
         title = L"未检测到手机";
-        detail = L"请连接 USB 并允许 USB 调试";
+        detail = L"请开启 USB 调试或 USB 网络共享";
         break;
     case HostStatus::State::Connecting:
         if (status.detail.find("not installed") != std::string::npos) {
             title = L"手机未安装 VirCam App";
             detail = L"请先安装 VirCam-Android.apk";
+        } else if (status.channel == "tether") {
+            title = L"正在通过 USB 网络共享连接…";
+            detail = L"请在手机上打开 VirCam App";
         } else {
             title = L"正在连接手机…";
             detail = Widen(status.detail);
@@ -1129,6 +1143,17 @@ void ApplyCommandLine(HostOptions& options) {
     for (int i = 1; i + 1 < count; ++i) {
         if (wcscmp(arguments[i], L"--adb") == 0) {
             options.adbPath = Narrow(arguments[++i]);
+        } else if (wcscmp(arguments[i], L"--channel") == 0) {
+            const std::wstring value = arguments[++i];
+            if (value == L"adb") {
+                options.transport = Transport::Adb;
+            } else if (value == L"tether") {
+                options.transport = Transport::Tether;
+            } else {
+                options.transport = Transport::Auto;
+            }
+        } else if (wcscmp(arguments[i], L"--tether-host") == 0) {
+            options.tetherHost = Narrow(arguments[++i]);
         }
     }
     LocalFree(arguments);

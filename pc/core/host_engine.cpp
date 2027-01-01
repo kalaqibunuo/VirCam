@@ -15,6 +15,7 @@
 #include "core/color_convert.h"
 #include "core/h264_decoder_mf.h"
 #include "core/h264_sps.h"
+#include "core/tether.h"
 
 namespace vircam {
 namespace {
@@ -299,106 +300,58 @@ void HostEngine::Run() {
     std::string forwardedSerial; // the device the current adb forward belongs to
     int forwardedPort = -1;
     while (!ShouldStop()) {
-        std::string serial;
-        std::string model;
-        for (const AdbDevice& device : adb.Devices()) {
-            if (device.state == "device") {
-                serial = device.serial;
-                model = device.model;
-            }
-        }
-        if (serial.empty()) {
-            UpdateStatus([](HostStatus& s) {
-                s.state = HostStatus::State::NoPhone;
-                s.detail = "waiting for a phone with USB debugging authorized";
-                s.fps = 0;
-                s.mbps = 0;
-                s.latencyMs = -1;
-            });
-            forwardedSerial.clear(); // adb drops the forwards with the device
-            EnsureCameraFormat();
-            Sleep(500);
-            continue;
-        }
-
-        UpdateStatus([&](HostStatus& s) {
-            s.state = HostStatus::State::Connecting;
-            s.device = model;
-            s.detail = "preparing the phone app";
-        });
-        const std::string installed = adb.Run({"-s", serial, "shell", "pm", "path", kAppPackage});
-        if (installed.find("package:") == std::string::npos) {
-            UpdateStatus([](HostStatus& s) {
-                s.detail = "phone app is not installed; install VirCam-Android.apk on the phone first";
-            });
-            Sleep(1000);
-            continue;
-        }
-        adb.Run({"-s", serial, "shell", "pm", "grant", kAppPackage, "android.permission.CAMERA"});
-        // So the service's notification is visible from the very first run (Android 13+; harmless before).
-        adb.Run({"-s", serial, "shell", "pm", "grant", kAppPackage, "android.permission.POST_NOTIFICATIONS"});
-        // adb accepts the TCP side of a forward even when nothing listens on the phone. Launching the
-        // activity brings the service up (and, on a locked phone, is what makes the start legal);
-        // the connection attempt below then waits for the app to answer.
-        adb.StartApp(serial, kAppComponent);
-
-        if (forwardedSerial != serial || forwardedPort < 0) {
-            forwardedPort = adb.Forward(serial, protocol::kSocketName);
-            forwardedSerial = forwardedPort < 0 ? std::string() : serial;
-        }
-        if (forwardedPort < 0) {
-            UpdateStatus([](HostStatus& s) { s.detail = "adb forward failed"; });
-            Sleep(1000);
-            continue;
-        }
-
-        // The app may still be starting: connect until it actually answers. adb accepts the TCP
-        // side immediately and closes it again when nothing listens, so a connection only counts
-        // once a packet has arrived.
-        std::unique_ptr<PacketConnection> connection;
-        Packet first;
-        for (int attempt = 0; attempt < 15 && !ShouldStop(); ++attempt) {
-            Socket socket;
-            if (!socket.Connect("127.0.0.1", static_cast<uint16_t>(forwardedPort))) {
-                Sleep(300);
+        bool adbTried = false;
+        AdbAttempt adbOutcome = AdbAttempt::NoDevice;
+        if (options_.transport != Transport::Tether) {
+            adbOutcome = TryAdb(adb, decoder, forwardedSerial, forwardedPort);
+            if (adbOutcome == AdbAttempt::Streamed) {
                 continue;
             }
-            socket.SetReceiveTimeout(kFirstPacketTimeoutMs);
-            auto candidate = std::make_unique<PacketConnection>(std::move(socket));
-            if (candidate->Read(first)) {
-                candidate->SetReceiveTimeout(kStreamTimeoutMs);
-                connection = std::move(candidate);
-                break;
+            adbTried = true;
+            if (options_.transport == Transport::Adb) {
+                if (adbOutcome == AdbAttempt::NoDevice) {
+                    UpdateStatus([](HostStatus& s) {
+                        s.state = HostStatus::State::NoPhone;
+                        s.channel.clear();
+                        s.detail = "waiting for a phone with USB debugging authorized";
+                        s.fps = 0;
+                        s.mbps = 0;
+                        s.latencyMs = -1;
+                    });
+                    EnsureCameraFormat();
+                    Sleep(500);
+                } else {
+                    Sleep(1000);
+                }
+                continue;
             }
-            Sleep(300);
         }
-        if (!connection) {
-            UpdateStatus([&](HostStatus& s) { s.detail = "the phone app did not answer (is VirCam installed and the phone unlocked once?)"; });
-            forwardedSerial.clear(); // make a fresh forward next time; the old one may be stale
-            Sleep(1000);
+
+        // Auto fallback (or tether-only): USB tethering exposes the phone as a network adapter on
+        // the same cable, so the stream runs as plain TCP without adb or USB debugging.
+        if (TryTether(decoder)) {
             continue;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            activeConnection_ = connection.get();
+        if (!adbTried || adbOutcome == AdbAttempt::NoDevice) {
+            // TryTether already published a "tethering detected / open the app" status when an
+            // adapter is present; only report the generic waiting state when neither path is up.
+            const bool tetherPresent = options_.tetherHost.empty() ? HasTetherAdapter() : true;
+            if (!tetherPresent) {
+                UpdateStatus([&](HostStatus& s) {
+                    s.state = HostStatus::State::NoPhone;
+                    s.channel.clear();
+                    s.detail = options_.transport == Transport::Tether
+                            ? "waiting for a phone with USB tethering enabled"
+                            : "waiting for a phone (USB debugging authorized, or USB tethering enabled)";
+                    s.fps = 0;
+                    s.mbps = 0;
+                    s.latencyMs = -1;
+                });
+                EnsureCameraFormat();
+            }
         }
-        UpdateStatus([&](HostStatus& s) {
-            s.state = HostStatus::State::Connecting;
-            s.detail = "connected, waiting for the phone stream";
-            s.fps = 0;
-            s.mbps = 0;
-            s.latencyMs = -1;
-        });
-        StreamLoop(*connection, decoder, std::move(first));
-
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            activeConnection_ = nullptr;
-        }
-        connection->Close();
-        decoder.Close();
-        Sleep(300);
+        Sleep(500);
     }
 
     if (forwardedPort >= 0) {
@@ -413,10 +366,185 @@ void HostEngine::Run() {
     CoUninitialize();
     UpdateStatus([](HostStatus& s) {
         s.state = HostStatus::State::Stopped;
+        s.channel.clear();
         s.detail = "stopped";
         s.fps = 0;
         s.consumers = 0;
     });
+}
+
+HostEngine::AdbAttempt HostEngine::TryAdb(Adb& adb, H264Decoder& decoder, std::string& forwardedSerial,
+                                          int& forwardedPort) {
+    std::string serial;
+    std::string model;
+    for (const AdbDevice& device : adb.Devices()) {
+        if (device.state == "device") {
+            serial = device.serial;
+            model = device.model;
+        }
+    }
+    if (serial.empty()) {
+        forwardedSerial.clear(); // adb drops the forwards with the device
+        return AdbAttempt::NoDevice;
+    }
+
+    UpdateStatus([&](HostStatus& s) {
+        s.state = HostStatus::State::Connecting;
+        s.channel = "adb";
+        s.device = model;
+        s.detail = "preparing the phone app";
+    });
+    const std::string installed = adb.Run({"-s", serial, "shell", "pm", "path", kAppPackage});
+    if (installed.find("package:") == std::string::npos) {
+        UpdateStatus([](HostStatus& s) {
+            s.channel.clear();
+            s.detail = "phone app is not installed; install VirCam-Android.apk on the phone first";
+        });
+        return AdbAttempt::NotInstalled;
+    }
+    adb.Run({"-s", serial, "shell", "pm", "grant", kAppPackage, "android.permission.CAMERA"});
+    // So the service's notification is visible from the very first run (Android 13+; harmless before).
+    adb.Run({"-s", serial, "shell", "pm", "grant", kAppPackage, "android.permission.POST_NOTIFICATIONS"});
+    // adb accepts the TCP side of a forward even when nothing listens on the phone. Launching the
+    // activity brings the service up (and, on a locked phone, is what makes the start legal);
+    // the connection attempt below then waits for the app to answer.
+    adb.StartApp(serial, kAppComponent);
+
+    if (forwardedSerial != serial || forwardedPort < 0) {
+        forwardedPort = adb.Forward(serial, protocol::kSocketName);
+        forwardedSerial = forwardedPort < 0 ? std::string() : serial;
+    }
+    if (forwardedPort < 0) {
+        UpdateStatus([](HostStatus& s) { s.detail = "adb forward failed"; });
+        return AdbAttempt::Failed;
+    }
+
+    // The app may still be starting: connect until it actually answers. adb accepts the TCP
+    // side immediately and closes it again when nothing listens, so a connection only counts
+    // once a packet has arrived.
+    std::unique_ptr<PacketConnection> connection;
+    Packet first;
+    for (int attempt = 0; attempt < 15 && !ShouldStop(); ++attempt) {
+        Socket socket;
+        if (!socket.Connect("127.0.0.1", static_cast<uint16_t>(forwardedPort))) {
+            Sleep(300);
+            continue;
+        }
+        socket.SetReceiveTimeout(kFirstPacketTimeoutMs);
+        auto candidate = std::make_unique<PacketConnection>(std::move(socket));
+        if (candidate->Read(first)) {
+            candidate->SetReceiveTimeout(kStreamTimeoutMs);
+            connection = std::move(candidate);
+            break;
+        }
+        Sleep(300);
+    }
+    if (!connection) {
+        UpdateStatus([](HostStatus& s) { s.detail = "the phone app did not answer (is VirCam installed and the phone unlocked once?)"; });
+        forwardedSerial.clear(); // make a fresh forward next time; the old one may be stale
+        return AdbAttempt::Failed;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activeConnection_ = connection.get();
+    }
+    UpdateStatus([&](HostStatus& s) {
+        s.state = HostStatus::State::Connecting;
+        s.channel = "adb";
+        s.detail = "connected, waiting for the phone stream";
+        s.fps = 0;
+        s.mbps = 0;
+        s.latencyMs = -1;
+    });
+    StreamLoop(*connection, decoder, std::move(first));
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activeConnection_ = nullptr;
+    }
+    connection->Close();
+    decoder.Close();
+    Sleep(300);
+    return AdbAttempt::Streamed;
+}
+
+bool HostEngine::TryTether(H264Decoder& decoder) {
+    std::vector<std::string> gateways;
+    if (!options_.tetherHost.empty()) {
+        gateways.push_back(options_.tetherHost);
+    } else {
+        gateways = FindTetherGateways();
+    }
+    if (gateways.empty()) {
+        return false;
+    }
+
+    UpdateStatus([&](HostStatus& s) {
+        s.state = HostStatus::State::Connecting;
+        s.channel = "tether";
+        s.device.clear();
+        s.detail = "connecting over USB tethering";
+        s.fps = 0;
+        s.mbps = 0;
+        s.latencyMs = -1;
+    });
+
+    std::unique_ptr<PacketConnection> connection;
+    Packet first;
+    for (const std::string& gateway : gateways) {
+        for (int attempt = 0; attempt < 2 && !ShouldStop(); ++attempt) {
+            Socket socket;
+            if (!socket.Connect(gateway.c_str(), protocol::kTetherPort)) {
+                break; // connection refused: the phone app is not listening yet
+            }
+            socket.SetReceiveTimeout(kFirstPacketTimeoutMs);
+            auto candidate = std::make_unique<PacketConnection>(std::move(socket));
+            if (candidate->Read(first)) {
+                candidate->SetReceiveTimeout(kStreamTimeoutMs);
+                connection = std::move(candidate);
+                break;
+            }
+            Sleep(200);
+        }
+        if (connection) {
+            break;
+        }
+    }
+    if (!connection) {
+        UpdateStatus([](HostStatus& s) {
+            s.state = HostStatus::State::Connecting;
+            s.channel = "tether";
+            s.detail = "USB tethering detected; open the VirCam app on the phone";
+            s.fps = 0;
+            s.mbps = 0;
+            s.latencyMs = -1;
+        });
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activeConnection_ = connection.get();
+    }
+    UpdateStatus([](HostStatus& s) {
+        s.state = HostStatus::State::Connecting;
+        s.channel = "tether";
+        s.detail = "connected over USB tethering, waiting for the phone stream";
+        s.fps = 0;
+        s.mbps = 0;
+        s.latencyMs = -1;
+    });
+    StreamLoop(*connection, decoder, std::move(first));
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activeConnection_ = nullptr;
+    }
+    connection->Close();
+    decoder.Close();
+    Sleep(300);
+    return true;
 }
 
 void HostEngine::StreamLoop(PacketConnection& connection, H264Decoder& decoder, Packet first) {

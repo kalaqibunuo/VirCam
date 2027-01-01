@@ -3,12 +3,16 @@
 
 namespace vircam {
 
-// Wire format of the single TCP connection between the Android app and the PC host
-// (`adb forward tcp:<port> localabstract:vircam`). All integers are little-endian.
+// Wire format of the single TCP connection between the Android app and the PC host. The PC reaches
+// the phone either through `adb forward tcp:<port> localabstract:vircam`, or, when USB debugging is
+// unavailable, directly over the USB tethering network link (the phone listens on kTetherPort on
+// its tethering interface and the PC connects to the phone's gateway address). All integers are
+// little-endian.
 namespace protocol {
 
 constexpr uint32_t kMagic = 0x56435631; // "VCV1"
 constexpr char kSocketName[] = "vircam";
+constexpr uint16_t kTetherPort = 17397; // TCP port on the phone's USB tethering interface
 
 enum class PacketType : uint8_t {
     VideoConfig = 0, // H.264 parameter sets (Annex B), no picture

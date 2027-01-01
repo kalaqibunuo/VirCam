@@ -15,10 +15,21 @@ struct IMFVirtualCamera;
 
 namespace vircam {
 
+class Adb;
+class H264Decoder;
+
+// How the PC reaches the phone:
+//   Auto   - adb tunnel when a USB-debugging-authorized phone is available, otherwise USB tethering
+//   Adb    - only `adb forward` (needs USB debugging)
+//   Tether - only USB tethering (phone network sharing over the USB cable, plain TCP, no adb)
+enum class Transport { Auto, Adb, Tether };
+
 struct HostOptions {
     std::string adbPath = "adb.exe";
     std::string stopFile;             // optional (console/dev): stop when this file exists
     std::string dumpPath;             // optional (console/dev): write the received H.264 stream here
+    Transport transport = Transport::Auto;
+    std::string tetherHost;           // optional: fixed phone address for the tether transport (dev/testing)
     bool registerCamera = true;       // create the MF virtual camera for this session
     uint32_t colorFlags = frame_wire::kColorFullRange; // fallback when the phone does not report its colour coding
     VideoSettings video;              // initial picture settings (normally from LoadSettings)
@@ -29,6 +40,7 @@ struct HostStatus {
     enum class State { Starting, NoPhone, Connecting, Streaming, Stopped, Error };
     State state = State::Starting;
     std::string detail;       // human-readable, e.g. "waiting for a phone with USB debugging authorized"
+    std::string channel;      // "adb" or "tether" while connecting/streaming, empty when idle
     std::string device;       // e.g. "vivo V2352A"
     std::string encoder;      // the phone's encoder name
     std::string facing;       // "back" or "front" as reported by the phone
@@ -45,7 +57,8 @@ struct HostStatus {
 // The engine behind both hosts (console vircam_host and the tray app):
 //   1. starts the frame hub (named pipe) that serves frames to the MF media source,
 //   2. registers the virtual camera with MFCreateVirtualCamera (session lifetime, current user),
-//   3. drives adb (launch the phone app, forward the socket) and keeps the tunnel up,
+//   3. drives adb (launch the phone app, forward the socket) or, when adb is unavailable and the
+//      user enabled USB tethering, connects directly to the phone's TCP port on that link,
 //   4. decodes the phone's H.264 and publishes NV12 frames (+ optional BGRA preview frames).
 // Run() blocks; call it on a worker thread.
 class HostEngine {
@@ -71,9 +84,17 @@ public:
     HostStatus Status() const;
 
 private:
+    enum class AdbAttempt { Streamed, NoDevice, NotInstalled, Failed };
     void UpdateStatus(const std::function<void(HostStatus&)>& mutate);
     bool ShouldStop() const;
-    void StreamLoop(PacketConnection& connection, class H264Decoder& decoder, Packet first);
+    // One full attempt over the adb tunnel: find the phone, start the app, forward the socket,
+    // connect and stream until the connection ends. Streamed means a session ran (try again).
+    AdbAttempt TryAdb(Adb& adb, H264Decoder& decoder, std::string& forwardedSerial, int& forwardedPort);
+    // One attempt over the USB tethering link (plain TCP to the phone's tether address). Returns true
+    // when a session ran. Leaves a "Connecting" status with channel "tether" when the adapter is up
+    // but the phone app is not answering.
+    bool TryTether(H264Decoder& decoder);
+    void StreamLoop(PacketConnection& connection, H264Decoder& decoder, Packet first);
     // Creates (or re-creates) the virtual camera so apps are offered the stream's current picture size.
     bool RegisterCamera();
     // Re-registers the virtual camera when its advertised size no longer matches the stream and no

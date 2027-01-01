@@ -7,6 +7,8 @@
 - 1080p 30 fps，从传感器曝光到电脑解码完成约 100 ms，解码只缓冲 1 帧
 - 切后台、熄屏都不断流；记住上次的摄像头、分辨率、码率、镜像和画面方向
 
+> **说明**：本项目完全由 AI Vibe Coding 生成，包括电脑端与手机端代码、构建与打包脚本以及文档。
+
 ## 系统要求
 
 | | 要求 |
@@ -29,6 +31,8 @@
 6. 手机可以直接按 Home 切到后台，或者按电源键熄屏，画面都会继续。手机通知栏会有一个 VirCam 常驻通知，上面有「停止」按钮可以停止。
 
 托盘启动时会自动完成：注册虚拟摄像头 → 拉起手机上已安装的 VirCam App → 启动手机端前台服务 → 建立 USB 隧道 → 开始推流。断开后会自动重连；如果手机上未安装 App，连接助手和托盘状态会提示先安装 `VirCam-Android.apk`。
+
+**备选通道（USB 网络共享）**：如果手机无法使用 USB 调试（无法授权、adb 不可用等），可以在手机上打开「USB 网络共享」，再打开并停留在 VirCam App 界面。手机端 App 会在 USB 共享网卡上监听 TCP 17397，电脑端自动探测到后改用这条直连 USB 的通道推流（不经过 adb，不经过 Wi-Fi/局域网）；连上后同样可以切后台或熄屏，预览界面的状态卡片会显示「USB 网络共享」。在使用 `auto` 模式时，adb 可用则优先走 adb。
 
 卸载入口在“设置 → 应用 → 已安装的应用 → VirCam”；卸载时会自动停止托盘、注销虚拟摄像头并清理开机自启、快捷方式和安装目录，手机上的 App 保留。
 
@@ -54,7 +58,7 @@
 | 右键 → 码率 | 自动 / 4 / 8 / 16 Mbps |
 | 右键 → 画面方向 | 自动跟随手机方向，或固定为某个方向 |
 | 右键 → 重新连接手机 | 手动断开并重连 |
-| 右键 → 连接助手… | 检查手机连接状态，给出 USB 调试、传输文件模式和 ADB 驱动的排查步骤 |
+| 右键 → 连接助手… | 检查手机连接状态，给出 USB 调试、传输文件模式、USB 网络共享和 ADB 驱动的排查步骤 |
 | 右键 → 开机自启动 | 勾选/取消登录 Windows 后自动启动托盘（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`） |
 | 右键 → 退出 | 停止并注销虚拟摄像头 |
 
@@ -70,9 +74,10 @@
 
 ```
 pc\build\Release\vircam_tray.exe --adb <adb.exe 路径> [--preview]
+pc\build\Release\vircam_tray.exe --channel auto|adb|tether [--tether-host <ip>]
 ```
 
-`--adb` 可省略：程序会先找同目录下的 `adb.exe`，再找 Android SDK 默认位置。`--preview` 启动时直接显示预览与控制面板；手机端 APK 需要自行安装。
+`--adb` 可省略：程序会先找同目录下的 `adb.exe`，再找 Android SDK 默认位置。`--preview` 启动时直接显示预览与控制面板；手机端 APK 需要自行安装。`--channel` 默认 `auto`（优先 adb，adb 不可用时自动改用 USB 网络共享）；`--tether-host` 用于手动指定 USB 网络共享时的手机地址（排障用）。
 
 调试时可以用控制台宿主，能看到实时日志（帧率、码率、延迟、连接状态）。它和托盘**二选一**，不要同时运行：
 
@@ -85,6 +90,8 @@ pc\build\Release\vircam_host.exe --adb <adb.exe>
 | 参数 | 作用 |
 |---|---|
 | `--no-camera` | 不注册虚拟摄像头，只看日志 |
+| `--channel <auto\|adb\|tether>` | 连接方式：`auto`（默认，优先 adb，不可用时自动改用 USB 网络共享）、`adb` 或 `tether` |
+| `--tether-host <ip>` | 指定 USB 网络共享使用的手机地址（调试/排障） |
 | `--serve <文件>` | 该文件出现时退出 |
 | `--video <宽x高[@帧率]>` | 例如 `1280x720`、`1920x1080@60`（帧率取手机支持的最接近值） |
 | `--bitrate <kbps>` | 0 = 自动 |
@@ -181,7 +188,7 @@ android/                  手机 App（Java）
   app/src/main/java/com/vircam/android/
     StreamService.java    前台服务（camera 类型）：通知、WakeLock，持有 StreamServer
     MainActivity.java     状态界面、权限申请、启动服务
-    StreamServer.java     本地 socket 服务、帧协议、控制命令、设置持久化
+    StreamServer.java     服务端：localabstract socket + USB 共享网卡 TCP(17397)、帧协议、控制命令、设置持久化
     Settings.java         摄像头/分辨率/帧率/码率/镜像/方向（SharedPreferences）
     CameraEncoder.java    Camera2 → GL → MediaCodec 编码管线
     GlRenderer.java       把相机画面旋转/镜像后画到编码器输入 Surface
@@ -192,7 +199,7 @@ android/                  手机 App（Java）
 
 pc/                       电脑端（C++20）
   common/                 协议定义（protocol.h 帧格式、frame_wire.h 帧分发消息、version.h 版本号）
-  core/                   adb 控制、开机自启、socket、MF H.264 解码、SPS VUI 解析、帧分发（命名管道）、设置、HostEngine
+  core/                   adb 控制、USB 共享网卡探测（tether）、开机自启、socket、MF H.264 解码、SPS VUI 解析、帧分发（命名管道）、设置、HostEngine
   source/                 MF 虚拟摄像头媒体源 DLL（Activator / MediaSource / MediaStream / FrameClient）
   host/                   控制台宿主 vircam_host.exe
   tray/                   托盘程序 vircam_tray.exe（含预览控制面板、连接助手对话框、资源与 Manifest）
@@ -222,7 +229,7 @@ dist/                     打包产物（git 忽略）
                                              └─────────────────────────────────────┘
 ```
 
-- **传输**：`adb forward` 把手机上的本地 socket 映射为电脑上的回环 TCP 端口，不需要额外驱动。
+- **传输**：默认 `adb forward` 把手机上的本地 socket 映射为电脑上的回环 TCP 端口；如果 USB 调试不可用，可改用 USB 网络共享：手机 App 同时在 USB 共享网卡（`rndis0`/`usb0`/`ncm0`）上监听 TCP 17397（只绑定该网卡地址，不暴露到 Wi-Fi 或移动网络），电脑端探测 RNDIS/NCM 网卡的网关地址（即手机地址）直连。两条通道使用完全相同的帧协议；`auto` 模式优先 adb，失败时自动回退到 USB 网络共享，状态里会标明当前通道（`via adb` / `via tether`）。
 - **手机端前台服务**：Android 10 以后只有 `camera` 类型的前台服务才允许在后台使用相机，所以 App 一启动就把推流放进前台服务并常驻一条通知；推流期间持有 WakeLock，熄屏后 CPU 不会休眠。主界面设置成可以在锁屏上显示，电脑通过 adb 拉起它时就等于用户在前台启动了服务。
 - **旋转和镜像**：相机画面先进 SurfaceTexture，再由 OpenGL 按手机的握持方向（加速度计）旋转、按需镜像后画到编码器的输入 Surface。很多手机的相机 HAL 会通过 buffer transform 把预览类流预先转过传感器方向（这台 vivo 就是这样；前置流还额外做了水平镜像），所以渲染器从 SurfaceTexture 的变换矩阵的列符号读出预旋转和镜像（以及裁剪比例），抵消镜像、只补转剩下的角度，避免转两次或者把竖向画面拉宽。手机转动时画面需要补转的方向前后置相反：后置摄像头和观看者朝同一方向看，手机顺时针转，画面也顺时针转回来；前置摄像头朝着观看者，方向相反（`rotation = SENSOR_ORIENTATION − deviceDegrees − 预旋转`，后置为 `+ deviceDegrees`）。竖握时相机给出的是 9:16 的画面，放在 16:9 的输出中间，两边黑边。
 - **虚拟摄像头**：Windows 11 的 `MFCreateVirtualCamera` 允许注册一个用户态媒体源作为摄像头。媒体源 DLL 会被 Frame Server 服务（session 0）加载，所以帧通过命名管道跨会话传递。
@@ -248,6 +255,7 @@ dist/                     打包产物（git 忽略）
 | 连接助手 | ✅ 首次启动自动弹出，正确检测已授权设备并给出指引 |
 | 开机自启 | ✅ 安装器写入与托盘菜单切换均正常，卸载时移除 |
 | 手机端 App 单独安装 | ✅ 发行包提供独立 `VirCam-Android.apk`，PC 端不自动安装；手机未安装时托盘给出明确提示 |
+| USB 网络共享备选通道 | ✅ `--channel tether` 与 adb 缺失时的自动回退均可推流 1920×1080 @ 30 fps（约 10 Mbps）；连接后切后台/熄屏不中断；关闭再开启 USB 网络共享后自动重新绑定并恢复连接；`auto` 在 adb 可用时仍优先走 adb |
 | 发布 APK 签名 | ✅ `build-release.sh` 使用非 debug 密钥签名，`apksigner verify` 通过 |
 | PC 签名流水线 | ✅ 使用临时自签名证书验证 `signtool` 签名成功（正式证书未提供） |
 | 测试设备 | vivo V2352A（Android 16），Windows 11 build 26300 |
@@ -261,6 +269,7 @@ dist/                     打包产物（git 忽略）
 - 平放的手机无法判断「哪边朝上」，会沿用最后一次判断出的方向（开机后默认按「竖屏正向」）。需要固定方向时在托盘菜单「画面方向」里指定。
 - 同一个虚拟摄像头同时只能被一个程序使用（Windows 默认的相机独占；实测第二个程序打开时两个都拿不到画面）。新版 Windows 11 在「设置 → 蓝牙和其他设备 → 相机 → VirCam → 高级设置」里有「允许多个应用同时使用相机」的开关，打开后可同时使用（本机未验证）。
 - 发行包包含 adb 和独立的手机端 APK，APK 需手动安装；若以旧 debug 签名版本升级到 release 签名版本，需要先在手机上卸载一次旧 App。仓库不包含正式 Android keystore 和 PC 代码签名证书，公开分发前需自行生成并配置（见「发布打包」）。
+- USB 网络共享备选通道需要在手机上开启「USB 网络共享」并让电脑识别到 RNDIS/NCM 网卡（Windows 一般免驱，个别机型可能需要厂商 USB 驱动）；未连接时部分手机系统（如测试机 vivo）会冻结后台的空闲 App，需先打开并停留在 VirCam App 界面等待连接，连上后即可切后台或熄屏。该通道只在测试机（RNDIS，10.153.9.0/24）上验证过，端口 17397 只绑定 USB 共享网卡。
 - 只支持一台手机同时连接（自动选第一台已授权的）。
 
 ## 开发笔记
@@ -290,4 +299,4 @@ adb logcat -s VirCam                    手机端日志（每秒一行：fps、�
 - [x] M1 可用版本：完整链路、托盘程序、相机与会议软件验收
 - [x] M2 稳定与体验：前台服务（后台/熄屏不断流）、记忆设置、分辨率/码率/镜像/画面方向、竖屏自动旋转
 - [x] M3 可分发：安装/卸载程序（自选安装路径）、ADB 与驱动引导、开机自启、独立 APK 分发、发布打包与签名支持
-- [ ] M4 扩展：USB 网络共享备选通道等
+- [x] M4 扩展：USB 网络共享备选通道（同一 USB 线上的独立 TCP 通道，adb 不可用时自动回退）

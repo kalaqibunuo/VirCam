@@ -1,7 +1,8 @@
 // VirCam console host (development/CI). Everything real lives in vircam::HostEngine; this wrapper
 // parses command-line options and prints the engine's status as log lines.
 //
-//   vircam_host [--adb <adb.exe>] [--serve <stopfile>] [--no-camera] [--color <flags>]
+//   vircam_host [--adb <adb.exe>] [--channel auto|adb|tether] [--tether-host <ip>]
+//               [--serve <stopfile>] [--no-camera] [--color <flags>]
 //               [--video <WxH[@fps]>] [--bitrate <kbps>] [--mirror] [--orientation <auto|0|90|180|270>]
 //               [--dump <file.h264>]
 // Picture settings default to the saved ones (HKCU\Software\VirCam); the options above override and re-save them.
@@ -53,6 +54,21 @@ int main(int argc, char** argv) {
         if (argument == "--adb" && !value.empty()) {
             options.adbPath = value;
             ++i;
+        } else if (argument == "--channel" && !value.empty()) {
+            if (value == "auto") {
+                options.transport = Transport::Auto;
+            } else if (value == "adb") {
+                options.transport = Transport::Adb;
+            } else if (value == "tether") {
+                options.transport = Transport::Tether;
+            } else {
+                fprintf(stderr, "vircam_host: --channel expects auto, adb or tether\n");
+                return 1;
+            }
+            ++i;
+        } else if (argument == "--tether-host" && !value.empty()) {
+            options.tetherHost = value;
+            ++i;
         } else if (argument == "--serve" && !value.empty()) {
             options.stopFile = value;
             ++i;
@@ -85,8 +101,8 @@ int main(int argc, char** argv) {
             ++i;
         } else {
             fprintf(stderr,
-                    "usage: vircam_host [--adb <adb.exe>] [--serve <stopfile>] "
-                    "[--no-camera] [--color <flags>]\n");
+                    "usage: vircam_host [--adb <adb.exe>] [--channel auto|adb|tether] [--tether-host <ip>] "
+                    "[--serve <stopfile>] [--no-camera] [--color <flags>]\n");
             return 1;
         }
     }
@@ -98,10 +114,11 @@ int main(int argc, char** argv) {
         char line[512];
         if (s.state == HostStatus::State::Streaming) {
             const std::string facing = s.facing.empty() ? std::string() : " | " + s.facing + (s.mirror ? " mirrored" : "");
+            const std::string channel = s.channel.empty() ? std::string() : " | via " + s.channel;
             snprintf(line, sizeof(line),
-                     "streaming: %u fps, %.2f Mbps, %ux%u, consumers %u, capture->PC %d ms%s%s%s%s%s", s.fps, s.mbps,
+                     "streaming: %u fps, %.2f Mbps, %ux%u, consumers %u, capture->PC %d ms%s%s%s%s%s%s", s.fps, s.mbps,
                      s.width, s.height, s.consumers, s.latencyMs, s.device.empty() ? "" : " | ", s.device.c_str(),
-                     s.encoder.empty() ? "" : " | ", s.encoder.c_str(), facing.c_str());
+                     s.encoder.empty() ? "" : " | ", s.encoder.c_str(), facing.c_str(), channel.c_str());
             Log("%s", line); // stats change every second, always print
             lastLine.clear();
         } else {
