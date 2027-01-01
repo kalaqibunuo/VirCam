@@ -13,3 +13,6 @@ android/local.properties
 ## Local tooling and throw-away experiments
 .tools/
 .spike/
+
+## Agent guidance (local only)
+CODEBUDDY.md
