@@ -2,6 +2,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <wrl/client.h>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,8 @@
 #include "core/frame_hub.h"
 #include "core/settings.h"
 #include "core/socket.h"
+
+struct IMFVirtualCamera;
 
 namespace vircam {
 
@@ -72,6 +75,12 @@ private:
     void UpdateStatus(const std::function<void(HostStatus&)>& mutate);
     bool ShouldStop() const;
     void StreamLoop(PacketConnection& connection, class H264Decoder& decoder, Packet first);
+    // Creates (or re-creates) the virtual camera so apps are offered the stream's current picture size.
+    bool RegisterCamera();
+    // Re-registers the virtual camera when its advertised size no longer matches the stream and no
+    // app has the camera open; call periodically. The Frame Server fixes a virtual camera's format
+    // list when the camera is registered, so this is what makes a resolution change reach apps.
+    void EnsureCameraFormat();
 
     HostOptions options_;
     StatusCallback onStatus_;
@@ -84,6 +93,10 @@ private:
     VideoSettings video_;
     std::vector<std::string> commands_;        // queued control messages for the phone
     PacketConnection* activeConnection_ = nullptr;
+    Microsoft::WRL::ComPtr<IMFVirtualCamera> camera_;
+    uint32_t advertisedWidth_ = 0;            // picture size the registered virtual camera offers
+    uint32_t advertisedHeight_ = 0;
+    bool waitingForConsumers_ = false;        // a re-registration is pending until apps close the camera
 
     FrameHub hub_;                             // serves frames to the MF media source
 };

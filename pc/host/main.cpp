@@ -125,9 +125,11 @@ int main(int argc, char** argv) {
         std::string line;
         while (std::getline(std::cin, line)) {
             if (!line.empty()) {
+                Log("control: %s", line.c_str());
                 engine.SendControl(line);
             }
         }
+        Log("stdin closed");
     });
     console.detach();
 

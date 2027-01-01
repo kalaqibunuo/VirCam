@@ -18,8 +18,8 @@ import android.util.Log;
  * before any reading, {@link #DEFAULT_DEGREES}).
  */
 final class DeviceOrientation implements SensorEventListener {
-    /** Used until the first reading, and whenever the phone lies flat: the common landscape stance. */
-    static final int DEFAULT_DEGREES = 90;
+    /** Used until the first reading, and whenever the phone lies flat: upright, as a phone on a stand usually is. */
+    static final int DEFAULT_DEGREES = 0;
 
     interface Listener {
         void onDeviceDegreesChanged(int degrees);

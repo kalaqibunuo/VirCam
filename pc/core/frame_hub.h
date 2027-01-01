@@ -38,6 +38,8 @@ public:
 
     // What readers are told before the first frame arrives (the format the host asked the phone for).
     void SetFormat(uint32_t width, uint32_t height, uint32_t fps, uint32_t colorFlags = 0);
+    // The format readers are currently told: the live stream's once frames flow, else the configured one.
+    void GetFormat(frame_wire::Info& info);
 
     uint32_t ClientCount() const;
     uint32_t ActiveCount() const; // readers whose stream is running, i.e. a consumer is capturing
@@ -53,6 +55,7 @@ private:
     void ServerMain();
     void ClientMain(HANDLE pipe, uint64_t id);
     void Forget(uint64_t id);
+    frame_wire::Info CurrentInfoLocked(); // mutex_ held
 
     std::wstring pipeName_;
     std::thread server_;

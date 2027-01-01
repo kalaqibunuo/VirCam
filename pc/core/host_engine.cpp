@@ -154,6 +154,18 @@ void HostEngine::SwitchCamera(const std::string& facing) {
 
 void HostEngine::SendControl(const std::string& json) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (json.find("\"settings\"") != std::string::npos) {
+        // A settings choice is the PC's choice too, or the hello sync would undo it right away.
+        VideoSettings parsed = video_;
+        uint32_t number = 0;
+        if (FindJsonNumber(json, "width", number)) parsed.width = number;
+        if (FindJsonNumber(json, "height", number)) parsed.height = number;
+        if (FindJsonNumber(json, "fps", number)) parsed.fps = number;
+        if (FindJsonNumber(json, "bitrateKbps", number)) parsed.bitrateKbps = number;
+        FindJsonBool(json, "mirror", parsed.mirror);
+        if (FindJsonNumber(json, "orientation", number)) parsed.orientation = static_cast<int>(number);
+        video_ = parsed;
+    }
     commands_.push_back(json);
 }
 
@@ -164,8 +176,68 @@ void HostEngine::ApplySettings(const VideoSettings& settings) {
         video_ = settings;
         commands_.push_back(SettingsCommand(settings));
     }
-    // Consumers that open the camera before the phone has switched get the new format right away.
+    // Readers that connect before the phone has switched are told the new format right away; the
+    // virtual camera itself is re-registered by EnsureCameraFormat once no app has it open.
     hub_.SetFormat(settings.width, settings.height, settings.fps, options_.colorFlags);
+}
+
+bool HostEngine::RegisterCamera() {
+    if (!options_.registerCamera) {
+        return false;
+    }
+    if (camera_) {
+        camera_->Remove();
+        camera_.Reset();
+    }
+    ComPtr<IMFVirtualCamera> camera;
+    HRESULT hr = MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource, MFVirtualCameraLifetime_Session,
+                                       MFVirtualCameraAccess_CurrentUser, options_.cameraName, kVirCamSourceClsidString,
+                                       nullptr, 0, &camera);
+    if (SUCCEEDED(hr)) {
+        hr = camera->Start(nullptr);
+    }
+    if (FAILED(hr)) {
+        UpdateStatus([](HostStatus& s) { s.virtualCamera = false; });
+        return false;
+    }
+    frame_wire::Info info{};
+    hub_.GetFormat(info);
+    advertisedWidth_ = info.width;
+    advertisedHeight_ = info.height;
+    camera_ = camera;
+    UpdateStatus([&](HostStatus& s) { s.virtualCamera = true; });
+    return true;
+}
+
+void HostEngine::EnsureCameraFormat() {
+    if (!options_.registerCamera || stop_) {
+        return;
+    }
+    frame_wire::Info info{};
+    hub_.GetFormat(info);
+    if (!camera_ || (info.width == advertisedWidth_ && info.height == advertisedHeight_)) {
+        waitingForConsumers_ = false;
+        return;
+    }
+    if (hub_.ActiveCount() != 0) {
+        // Removing the camera now would pull it from under the app that is using it; wait. (The
+        // Frame Server keeps one idle source instance connected at all times, so only streams that
+        // are actually running count.)
+        if (!waitingForConsumers_) {
+            waitingForConsumers_ = true;
+            char text[160];
+            snprintf(text, sizeof(text), "waiting for apps to close the camera before switching it to %ux%u", info.width,
+                     info.height);
+            UpdateStatus([&](HostStatus& s) { s.detail = text; });
+        }
+        return;
+    }
+    if (RegisterCamera()) {
+        char text[96];
+        snprintf(text, sizeof(text), "virtual camera now offers %ux%u", info.width, info.height);
+        UpdateStatus([&](HostStatus& s) { s.detail = text; });
+        waitingForConsumers_ = false;
+    }
 }
 
 VideoSettings HostEngine::Settings() const {
@@ -212,19 +284,11 @@ void HostEngine::Run() {
         return;
     }
 
-    ComPtr<IMFVirtualCamera> camera;
-    HRESULT cameraHr = S_OK;
-    if (options_.registerCamera) {
-        cameraHr = MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource, MFVirtualCameraLifetime_Session,
-                                         MFVirtualCameraAccess_CurrentUser, options_.cameraName, kVirCamSourceClsidString,
-                                         nullptr, 0, &camera);
-        if (SUCCEEDED(cameraHr)) {
-            cameraHr = camera->Start(nullptr);
-        }
-    }
+    const bool registered = RegisterCamera();
     UpdateStatus([&](HostStatus& s) {
-        s.virtualCamera = options_.registerCamera && SUCCEEDED(cameraHr);
-        s.detail = s.virtualCamera ? "virtual camera registered" : "virtual camera not available (is vircam_source.dll registered?)";
+        s.virtualCamera = registered;
+        s.detail = registered ? "virtual camera registered"
+                              : "virtual camera not available (is vircam_source.dll registered?)";
     });
 
     Adb adb(options_.adbPath);
@@ -251,6 +315,7 @@ void HostEngine::Run() {
                 s.latencyMs = -1;
             });
             forwardedSerial.clear(); // adb drops the forwards with the device
+            EnsureCameraFormat();
             Sleep(500);
             continue;
         }
@@ -336,9 +401,9 @@ void HostEngine::Run() {
     if (forwardedPort >= 0) {
         adb.Run({"-s", forwardedSerial, "forward", "--remove", "tcp:" + std::to_string(forwardedPort)});
     }
-    if (camera) {
-        camera->Remove();
-        camera.Reset();
+    if (camera_) {
+        camera_->Remove();
+        camera_.Reset();
     }
     hub_.Stop();
     MFShutdown();
@@ -532,11 +597,14 @@ void HostEngine::StreamLoop(PacketConnection& connection, H264Decoder& decoder, 
             pingAt = now;
         }
         if (now - reportAt >= 1000000) {
+            EnsureCameraFormat();
             const uint32_t consumers = hub_.ActiveCount();
             const int64_t latencyUs = lastLatencyUs >= 0 ? lastLatencyUs : wireLatencyUs;
             UpdateStatus([&](HostStatus& s) {
                 s.state = HostStatus::State::Streaming;
-                s.detail.clear();
+                if (!waitingForConsumers_) {
+                    s.detail.clear();
+                }
                 s.width = width;
                 s.height = height;
                 s.fps = frames;

@@ -44,7 +44,9 @@ VideoSettings LoadSettings() {
     settings.mirror = ReadDword(key, L"Mirror", 0) != 0;
     settings.orientation = static_cast<int>(ReadDword(key, L"Orientation", 0xFFFFFFFFu));
     RegCloseKey(key);
-    if (settings.width < 176 || settings.width > 3840 || settings.height < 144 || settings.height > 2160) {
+    // Landscape only: the Frame Server's DirectShow bridge garbles portrait picture sizes.
+    if (settings.width < 176 || settings.width > 3840 || settings.height < 144 || settings.height > 2160
+            || settings.width < settings.height) {
         settings.width = 1920;
         settings.height = 1080;
     }
@@ -84,7 +86,7 @@ bool ParseVideoSize(const std::string& text, VideoSettings& settings) {
     unsigned long height = 0;
     int consumed = 0;
     if (sscanf_s(text.c_str(), "%lux%lu%n", &width, &height, &consumed) != 2 || width < 176 || width > 3840
-            || height < 144 || height > 2160) {
+            || height < 144 || height > 2160 || width < height) {
         return false;
     }
     unsigned long fps = settings.fps;

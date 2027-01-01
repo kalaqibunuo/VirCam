@@ -158,6 +158,29 @@ void FrameHub::SetFormat(uint32_t width, uint32_t height, uint32_t fps, uint32_t
     configured_.colorFlags = colorFlags;
 }
 
+void FrameHub::GetFormat(frame_wire::Info& info) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    info = CurrentInfoLocked();
+}
+
+frame_wire::Info FrameHub::CurrentInfoLocked() {
+    frame_wire::Info info = configured_;
+    if (latest_) { // the live format wins once the phone streams
+        info.width = latest_->header.width;
+        info.height = latest_->header.height;
+        info.colorFlags = latest_->header.colorFlags;
+        info.fps = latest_->fps;
+    }
+    if (info.width == 0 || info.height == 0) {
+        info.width = 1920;
+        info.height = 1080;
+    }
+    if (info.fps == 0) {
+        info.fps = 30;
+    }
+    return info;
+}
+
 void FrameHub::Publish(HubFrame&& frame) {
     std::lock_guard<std::mutex> lock(mutex_);
     latest_ = std::make_shared<HubFrame>(std::move(frame));
@@ -276,20 +299,7 @@ void FrameHub::ClientMain(HANDLE pipe, uint64_t id) {
     frame_wire::Info info{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        info = configured_;
-        if (latest_) { // the live format wins once the phone streams
-            info.width = latest_->header.width;
-            info.height = latest_->header.height;
-            info.colorFlags = latest_->header.colorFlags;
-            info.fps = latest_->fps;
-        }
-        if (info.width == 0 || info.height == 0) {
-            info.width = 1920;
-            info.height = 1080;
-        }
-        if (info.fps == 0) {
-            info.fps = 30;
-        }
+        info = CurrentInfoLocked();
     }
     ok = ok && WriteMessage(pipe, frame_wire::kInfoTag, &info, sizeof(info));
 

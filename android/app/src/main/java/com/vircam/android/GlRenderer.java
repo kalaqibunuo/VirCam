@@ -26,12 +26,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Draws the camera picture into the encoder's input surface: rotated to the device orientation,
- * optionally mirrored, and fitted into the output frame (black bars when the aspect differs).
+ * Draws the camera picture into the encoder's input surface: turned to match how the phone is
+ * held, optionally mirrored, and fitted into the output frame (black bars when the aspect differs).
  *
  * <p>The camera writes into a {@link SurfaceTexture} bound to an external GL texture. Every new
  * camera frame triggers one draw + swap on the GL thread, so the encoder receives exactly the
  * camera's frames, stamped with the camera's own timestamps.
+ *
+ * <p>Two rotations are involved. The camera's buffers may already be turned (many HALs rotate
+ * preview-type streams by the sensor orientation through the buffer transform, which the
+ * SurfaceTexture reports as its transform matrix). The renderer reads that rotation from the
+ * matrix, so the picture is neither turned twice nor stretched, and then turns it further to match
+ * the device orientation.
  */
 final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private static final String TAG = "VirCam";
@@ -92,19 +98,37 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
     private int texMatrixLocation;
     private int positionLocation;
     private int texCoordLocation;
-    private int sourceWidth;
-    private int sourceHeight;
-    private int outputWidth;
+    private int bufferWidth;   // the camera's stream size
+    private int bufferHeight;
+    private int outputWidth;   // the encoder's input surface
     private int outputHeight;
+    private int contentWidth;  // the picture as displayed once the buffer's own rotation is applied
+    private int contentHeight;
+    private volatile int sourceRotation; // 0/90/180/270: how far the camera's buffers are already turned (clockwise)
+    private volatile int sensorOrientation;
+    private volatile int deviceDegrees;  // how far the phone is turned clockwise from upright
+    private volatile int rotation;       // clockwise degrees applied on top of sourceRotation
+    private volatile boolean mirror;
     private long drawnFrames;
 
-    private volatile int rotation;      // clockwise degrees applied to the camera image
-    private volatile boolean mirror;
+    private long statsStartNs;
+    private long statsSensorAgeNs;
+    private long statsSwapNs;
+    private long statsFrames;
 
-    /** Prepares the GL thread and the encoder surface; false if GL is unavailable on this device. */
-    boolean start(Surface encoderSurface, int width, int height) throws InterruptedException {
-        sourceWidth = width;
-        sourceHeight = height;
+    /**
+     * Prepares the GL thread and the encoder surface. {@code bufferWidth x bufferHeight} is the
+     * camera stream (usually landscape, whatever the phone's orientation), {@code outputWidth x
+     * outputHeight} the encoded picture. False if GL is unavailable on this device.
+     */
+    boolean start(Surface encoderSurface, int bufferWidth, int bufferHeight, int outputWidth, int outputHeight)
+            throws InterruptedException {
+        this.bufferWidth = bufferWidth;
+        this.bufferHeight = bufferHeight;
+        this.outputWidth = outputWidth;
+        this.outputHeight = outputHeight;
+        contentWidth = bufferWidth;
+        contentHeight = bufferHeight;
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Boolean> ok = new AtomicReference<>(false);
         thread.start();
@@ -131,9 +155,15 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
         return cameraSurface;
     }
 
-    /** Clockwise rotation (0/90/180/270) applied to the camera image; takes effect on the next frame. */
-    void setRotation(int degrees) {
-        rotation = ((degrees % 360) + 360) % 360;
+    /**
+     * Turns the picture so it is upright for how the phone is held: {@code sensorOrientation} is
+     * the camera's {@code SENSOR_ORIENTATION}, {@code deviceDegrees} how far the phone is turned
+     * clockwise from its natural upright orientation (0/90/180/270). Takes effect on the next frame.
+     */
+    void setUpright(int sensorOrientation, int deviceDegrees) {
+        this.sensorOrientation = sensorOrientation;
+        this.deviceDegrees = deviceDegrees;
+        updateRotation();
     }
 
     void setMirror(boolean enabled) {
@@ -157,6 +187,27 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
             Thread.currentThread().interrupt();
         }
         thread.quitSafely();
+    }
+
+    /**
+     * The clockwise rotation the buffer's transform already applies to the picture, i.e. which
+     * corner of the displayed quad the buffer's top-left pixel ends up in. 0 for the usual plain
+     * vertical flip, 90 for a HAL that turns preview streams by the sensor orientation.
+     */
+    static int rotationOfTransform(float[] m) {
+        // (s, t) = (m0*u + m4*v + m12, m1*u + m5*v + m13); find (u, v) for the buffer's top-left (0, 0).
+        float det = m[0] * m[5] - m[4] * m[1];
+        if (Math.abs(det) < 0.5f) {
+            return 0;
+        }
+        float u = (m[5] * -m[12] - m[4] * -m[13]) / det;
+        float v = (m[0] * -m[13] - m[1] * -m[12]) / det;
+        boolean right = u > 0.5f;
+        boolean top = v > 0.5f; // the quad's v axis points up
+        if (top) {
+            return right ? 90 : 0;
+        }
+        return right ? 180 : 270;
     }
 
     // ---- GL thread -------------------------------------------------------------------------------
@@ -192,9 +243,9 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
         }
         int[] size = new int[1];
         EGL14.eglQuerySurface(display, windowSurface, EGL14.EGL_WIDTH, size, 0);
-        outputWidth = size[0] > 0 ? size[0] : sourceWidth;
+        outputWidth = size[0] > 0 ? size[0] : outputWidth;
         EGL14.eglQuerySurface(display, windowSurface, EGL14.EGL_HEIGHT, size, 0);
-        outputHeight = size[0] > 0 ? size[0] : sourceHeight;
+        outputHeight = size[0] > 0 ? size[0] : outputHeight;
 
         program = buildProgram();
         if (program == 0) {
@@ -218,9 +269,9 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
 
         cameraTexture = new SurfaceTexture(textureId);
         cameraTexture.setOnFrameAvailableListener(this, handler);
-        cameraTexture.setDefaultBufferSize(sourceWidth, sourceHeight);
+        cameraTexture.setDefaultBufferSize(bufferWidth, bufferHeight);
         cameraSurface = new Surface(cameraTexture);
-        Log.i(TAG, String.format(Locale.US, "GL renderer ready: camera %dx%d -> encoder %dx%d", sourceWidth, sourceHeight,
+        Log.i(TAG, String.format(Locale.US, "GL renderer ready: camera %dx%d -> encoder %dx%d", bufferWidth, bufferHeight,
                 outputWidth, outputHeight));
         return true;
     }
@@ -336,15 +387,28 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
         }
     }
 
-    private long statsStartNs;
-    private long statsSensorAgeNs;
-    private long statsSwapNs;
-    private long statsFrames;
+    private void updateRotation() {
+        rotation = ((sensorOrientation - deviceDegrees - sourceRotation) % 360 + 360) % 360;
+    }
 
     private void drawFrame() {
         long drawStart = System.nanoTime();
         cameraTexture.updateTexImage();
         cameraTexture.getTransformMatrix(texMatrix);
+
+        // The buffer's own rotation decides whether the picture is landscape or portrait as displayed.
+        int detected = rotationOfTransform(texMatrix);
+        if (detected != sourceRotation || drawnFrames == 0) {
+            sourceRotation = detected;
+            boolean turned = detected == 90 || detected == 270;
+            contentWidth = turned ? bufferHeight : bufferWidth;
+            contentHeight = turned ? bufferWidth : bufferHeight;
+            updateRotation();
+            if (drawnFrames == 0) {
+                Log.i(TAG, "camera buffers come pre-rotated by " + detected + " degrees; content " + contentWidth + "x"
+                        + contentHeight + ", applied rotation " + rotation);
+            }
+        }
 
         GLES20.glClearColor(0f, 0f, 0f, 1f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
@@ -380,13 +444,9 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
         statsSensorAgeNs += drawStart - cameraTimestamp;
         statsSwapNs += swapEnd - swapStart;
         statsFrames++;
-        if (drawnFrames == 1) {
-            Log.i(TAG, "first frame drawn (rotation " + rotation + ", mirror " + mirror + "), sensor age "
-                    + (now - cameraTimestamp) / 1_000_000 + " ms");
-        }
-        if (swapEnd - statsStartNs >= 1_000_000_000L && statsFrames > 0) {
-            Log.i(TAG, String.format(Locale.US, "gl: sensor->draw %.1f ms, draw+swap %.1f ms, %d frames",
-                    statsSensorAgeNs / 1e6 / statsFrames, statsSwapNs / 1e6 / statsFrames, statsFrames));
+        if (swapEnd - statsStartNs >= 5_000_000_000L && statsFrames > 0) {
+            Log.i(TAG, String.format(Locale.US, "gl: sensor->draw %.1f ms, draw+swap %.1f ms, %d frames, rotation %d",
+                    statsSensorAgeNs / 1e6 / statsFrames, statsSwapNs / 1e6 / statsFrames, statsFrames, rotation));
             statsStartNs = swapEnd;
             statsSensorAgeNs = 0;
             statsSwapNs = 0;
@@ -396,18 +456,18 @@ final class GlRenderer implements SurfaceTexture.OnFrameAvailableListener {
 
     /**
      * Builds the matrix that maps the full quad (-1..1, y up) to its place in the output:
-     * quad -> source pixels centred on the origin (y down) -> rotate clockwise -> scale to fit
+     * quad -> content pixels centred on the origin (y down) -> rotate clockwise -> scale to fit
      * -> mirror -> centre of the output -> NDC.
      */
     private void computeMvp() {
         Matrix.setIdentityM(srcToPixel, 0);
-        srcToPixel[0] = sourceWidth / 2f;
-        srcToPixel[5] = -sourceHeight / 2f;
+        srcToPixel[0] = contentWidth / 2f;
+        srcToPixel[5] = -contentHeight / 2f;
 
         Matrix.setRotateM(rotate, 0, rotation, 0f, 0f, 1f); // +angle in y-down pixels is clockwise on screen
         boolean swapped = rotation == 90 || rotation == 270;
-        float rotatedWidth = swapped ? sourceHeight : sourceWidth;
-        float rotatedHeight = swapped ? sourceWidth : sourceHeight;
+        float rotatedWidth = swapped ? contentHeight : contentWidth;
+        float rotatedHeight = swapped ? contentWidth : contentHeight;
         float scale = Math.min(outputWidth / rotatedWidth, outputHeight / rotatedHeight);
 
         Matrix.setIdentityM(fit, 0);

@@ -57,7 +57,7 @@ final class CameraEncoder implements Closeable {
     private Thread drainThread;
     private volatile GlRenderer renderer;
     private DeviceOrientation orientation;
-    private int sensorOrientation;
+    private int sensorOrientation; // needed by the renderer to tell how far to turn the picture
 
     private volatile boolean switchRequested;
     private volatile boolean restartRequested;
@@ -91,29 +91,38 @@ final class CameraEncoder implements Closeable {
             CameraCharacteristics characteristics = manager.getCameraCharacteristics(cameraId);
             Integer orientationDegrees = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = orientationDegrees == null ? 0 : orientationDegrees;
-            Size size = chooseSize(characteristics, settings.width, settings.height);
+            // The camera stream is landscape whatever the phone's orientation (the sensor is mounted
+            // that way and turned later); a portrait output just means the GL renderer draws the
+            // upright picture into a portrait frame.
+            Size output = new Size(settings.width, settings.height);
+            Size wanted = output.getWidth() >= output.getHeight() ? output : new Size(output.getHeight(), output.getWidth());
+            Size cameraSize = chooseSize(characteristics, wanted.getWidth(), wanted.getHeight());
             Range<Integer> fpsRange = chooseFpsRange(characteristics, settings.fps);
-
-            startEncoder(size, fpsRange.getUpper(), settings.bitrateKbps);
-            actualWidth = size.getWidth();
-            actualHeight = size.getHeight();
+            actualWidth = output.getWidth();
+            actualHeight = output.getHeight();
             actualFps = fpsRange.getUpper();
 
-            // Rotation needs a GL step in between; without it the camera feeds the encoder directly.
+            startEncoder(output, actualFps, settings.bitrateKbps);
+
+            // Rotation (and any portrait output) needs the GL step; without it the camera feeds the
+            // encoder directly, which only works for a landscape picture in sensor orientation.
             Surface target = inputSurface;
             GlRenderer gl = new GlRenderer();
             boolean glReady;
             try {
-                glReady = gl.start(inputSurface, size.getWidth(), size.getHeight());
+                glReady = gl.start(inputSurface, cameraSize.getWidth(), cameraSize.getHeight(), output.getWidth(), output.getHeight());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 glReady = false;
+            }
+            if (!glReady && output.getWidth() < output.getHeight()) {
+                throw new IOException("GL is unavailable, cannot produce a portrait picture");
             }
             if (glReady) {
                 renderer = gl;
                 gl.setMirror(settings.mirror);
                 target = gl.getInputSurface();
-                orientation = new DeviceOrientation(context, handler, this::applyDeviceDegrees);
+                orientation = new DeviceOrientation(context, handler, degrees -> gl.setUpright(sensorOrientation, degrees));
                 orientation.start();
                 orientation.force(settings.orientation);
             }
@@ -121,7 +130,7 @@ final class CameraEncoder implements Closeable {
             startCamera(manager, cameraId, fpsRange, target);
 
             listener.onStatus(String.format(Locale.US, "streaming %s %dx%d @%d fps via %s%s",
-                    settings.isFront() ? "front" : "back", size.getWidth(), size.getHeight(), fpsRange.getUpper(),
+                    settings.isFront() ? "front" : "back", output.getWidth(), output.getHeight(), actualFps,
                     codec.getName(), renderer == null ? " (no rotation: GL unavailable)" : ""));
             // The hello goes out from the drain thread once the encoder has announced its output format.
 
@@ -181,14 +190,6 @@ final class CameraEncoder implements Closeable {
                     // codec already stopped
                 }
             });
-        }
-    }
-
-    /** Rotates the picture so it is upright for the PC however the phone is turned. */
-    private void applyDeviceDegrees(int deviceDegrees) {
-        GlRenderer gl = renderer;
-        if (gl != null) {
-            gl.setRotation((sensorOrientation - deviceDegrees + 360) % 360);
         }
     }
 
