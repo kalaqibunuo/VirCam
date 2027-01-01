@@ -57,7 +57,7 @@ target_link_libraries(decode_test PRIVATE vircam_core mf mfuuid)
 add_executable(vircam_tray WIN32 tray/tray.cpp tray/guide_dialog.cpp tray/tray.rc)
 target_compile_definitions(vircam_tray PRIVATE ${VIRCAM_DEFS})
 target_link_options(vircam_tray PRIVATE "/MANIFEST:NO")
-target_link_libraries(vircam_tray PRIVATE vircam_core user32 gdi32 shell32)
+target_link_libraries(vircam_tray PRIVATE vircam_core user32 gdi32 shell32 uxtheme dwmapi msimg32 comctl32)
 
 # ---- installer / uninstaller: copies the payload next to it, registers the media source (HKLM) ----
 add_executable(vircam_setup WIN32 installer/setup_main.cpp installer/setup.rc core/autostart.cpp)

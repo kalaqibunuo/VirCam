@@ -1,7 +1,7 @@
 // VirCam installer / uninstaller.
 //
 // GUI:        VirCamSetup.exe
-// Silent:     VirCamSetup.exe /S [/DIR=<dir>] [/AUTOSTART|/NOAUTOSTART] [/LOG=<file>]
+// Silent:     VirCamSetup.exe /S [/DIR=<dir>] [/AUTOSTART|/NOAUTOSTART] [/DESKTOP|/NODESKTOP] [/LOG=<file>]
 // Uninstall:  <install dir>\uninstall.exe /uninstall [/S]   (or VirCamSetup.exe /uninstall /DIR=<dir>)
 //
 // The installer is deliberately self-contained: it expects its payload (tray, media source DLL,
@@ -41,6 +41,8 @@ struct Options {
     DWORD waitPid = 0;
     bool autostart = false;
     bool autostartSet = false;
+    bool desktop = false;
+    bool desktopSet = false;
     std::wstring installDir;
     std::wstring payloadDir;
     std::wstring logPath;
@@ -500,13 +502,17 @@ bool CallDllServer(const std::wstring& dllPath, bool registerServer, HRESULT& re
     return SUCCEEDED(result);
 }
 
-bool CreateShortcut(const std::wstring& lnkPath, const std::wstring& target, const std::wstring& description) {
+bool CreateShortcut(const std::wstring& lnkPath, const std::wstring& target, const std::wstring& description,
+                    const std::wstring& arguments = {}) {
     IShellLinkW* link = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
                                 reinterpret_cast<void**>(&link)))) {
         return false;
     }
     link->SetPath(target.c_str());
+    if (!arguments.empty()) {
+        link->SetArguments(arguments.c_str());
+    }
     link->SetDescription(description.c_str());
     link->SetWorkingDirectory(DirectoryOf(target).c_str());
     link->SetIconLocation(target.c_str(), 0);
@@ -554,12 +560,12 @@ bool WriteUninstallEntry(const std::wstring& installDir) {
 
 // ---- install / uninstall ------------------------------------------------------------------------
 
-bool InstallProduct(const std::wstring& installDir, const std::wstring& payloadDir, bool autostart,
+bool InstallProduct(const std::wstring& installDir, const std::wstring& payloadDir, bool autostart, bool desktop,
                     const Progress& progress, std::wstring& error) {
     progress(3, L"正在检查系统版本…");
     const DWORD build = WindowsBuildNumber();
-    Log(L"install: build=%lu dir=%ls payload=%ls autostart=%d", build, installDir.c_str(), payloadDir.c_str(),
-        autostart ? 1 : 0);
+    Log(L"install: build=%lu dir=%ls payload=%ls autostart=%d desktop=%d", build, installDir.c_str(),
+        payloadDir.c_str(), autostart ? 1 : 0, desktop ? 1 : 0);
     if (build < kMinWindowsBuild) {
         error = L"VirCam 需要 Windows 11（build 22000 及以上）。当前系统 build：" + std::to_wstring(build) + L"。";
         return false;
@@ -618,16 +624,24 @@ bool InstallProduct(const std::wstring& installDir, const std::wstring& payloadD
     }
     frameServer.Resume();
 
-    progress(72, L"正在创建开始菜单快捷方式…");
+    progress(72, L"正在创建快捷方式…");
+    const std::wstring tray = JoinPath(installDir, L"vircam_tray.exe");
     const std::wstring shortcut = StartMenuShortcutPath();
-    if (shortcut.empty() || !CreateShortcut(shortcut, JoinPath(installDir, L"vircam_tray.exe"),
-                                            L"VirCam 虚拟摄像头")) {
+    if (shortcut.empty() || !CreateShortcut(shortcut, tray, L"VirCam 虚拟摄像头")) {
         error = L"无法创建开始菜单快捷方式。";
         return false;
     }
+    if (desktop) {
+        const std::wstring desktopShortcut = CommonDesktopShortcutPath();
+        if (desktopShortcut.empty()
+                || !CreateShortcut(desktopShortcut, tray, L"打开 VirCam 预览与控制面板", L"--preview")) {
+            error = L"无法创建桌面快捷方式。";
+            return false;
+        }
+    }
 
     progress(82, autostart ? L"正在设置开机自启动…" : L"正在更新开机自启动设置…");
-    if (!SetAutostart(autostart, JoinPath(installDir, L"vircam_tray.exe"))) {
+    if (!SetAutostart(autostart, tray)) {
         error = L"无法更新开机自启动设置，请检查当前用户注册表权限。";
         return false;
     }
@@ -704,6 +718,7 @@ struct DialogState {
     std::wstring installDir;
     std::wstring payloadDir;
     bool uninstall = false;
+    bool desktop = false;
     bool finished = false;
     HFONT titleFont = nullptr;
     HFONT subtitleFont = nullptr;
@@ -804,6 +819,7 @@ INT_PTR CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
             ShowWindow(GetDlgItem(hwnd, IDC_SETUP_DIR_LABEL), SW_HIDE);
             ShowWindow(GetDlgItem(hwnd, IDC_SETUP_DIR), SW_HIDE);
             ShowWindow(GetDlgItem(hwnd, IDC_SETUP_BROWSE), SW_HIDE);
+            ShowWindow(GetDlgItem(hwnd, IDC_SETUP_DESKTOP), SW_HIDE);
             SetDlgItemTextW(hwnd, IDOK, L"卸载");
             SetDlgItemTextW(hwnd, IDC_SETUP_STATUS, L"点击“卸载”开始。");
         } else {
@@ -811,6 +827,8 @@ INT_PTR CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
             SetDlgItemTextW(hwnd, IDC_SETUP_DIR, state->installDir.c_str());
             const bool autostart = IsAutostartEnabled();
             CheckDlgButton(hwnd, IDC_SETUP_AUTOSTART, autostart ? BST_CHECKED : BST_UNCHECKED);
+            const bool desktop = g_options.desktopSet ? g_options.desktop : true;
+            CheckDlgButton(hwnd, IDC_SETUP_DESKTOP, desktop ? BST_CHECKED : BST_UNCHECKED);
             SetDlgItemTextW(hwnd, IDC_SETUP_BODY,
                             L"安装内容：虚拟摄像头组件、托盘程序和 ADB 工具。\n"
                             L"手机端 App 需单独安装随包提供的 VirCam-Android.apk。");
@@ -889,7 +907,8 @@ INT_PTR CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
             const bool ok = state->uninstall
                     ? UninstallProduct(state->installDir, progress, error)
                     : InstallProduct(state->installDir, state->payloadDir,
-                                     IsDlgButtonChecked(hwnd, IDC_SETUP_AUTOSTART) == BST_CHECKED, progress, error);
+                                     IsDlgButtonChecked(hwnd, IDC_SETUP_AUTOSTART) == BST_CHECKED,
+                                     IsDlgButtonChecked(hwnd, IDC_SETUP_DESKTOP) == BST_CHECKED, progress, error);
             if (!ok) {
                 Log(L"failed: %ls", error.c_str());
                 ShowWindow(progressBar, SW_HIDE);
@@ -910,6 +929,7 @@ INT_PTR CALLBACK SetupProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
             ShowWindow(GetDlgItem(hwnd, IDC_SETUP_DIR_LABEL), SW_HIDE);
             ShowWindow(dirEdit, SW_HIDE);
             ShowWindow(browse, SW_HIDE);
+            ShowWindow(GetDlgItem(hwnd, IDC_SETUP_DESKTOP), SW_HIDE);
             ShowWindow(cancel, SW_HIDE);
             SetDlgItemTextW(hwnd, IDOK, L"完成");
             if (state->uninstall) {
@@ -979,6 +999,12 @@ bool InitOptions(std::wstring& error) {
             } else if (_wcsicmp(argument.c_str(), L"/noautostart") == 0) {
                 g_options.autostart = false;
                 g_options.autostartSet = true;
+            } else if (_wcsicmp(argument.c_str(), L"/desktop") == 0) {
+                g_options.desktop = true;
+                g_options.desktopSet = true;
+            } else if (_wcsicmp(argument.c_str(), L"/nodesktop") == 0) {
+                g_options.desktop = false;
+                g_options.desktopSet = true;
             } else if (argument.rfind(L"/DIR=", 0) == 0) {
                 g_options.installDir = argument.substr(5);
             } else if (argument.rfind(L"/PAYLOAD=", 0) == 0) {
@@ -1093,7 +1119,8 @@ bool RunSilent() {
     if (g_options.uninstall) {
         ok = UninstallProduct(g_options.installDir, progress, error);
     } else {
-        ok = InstallProduct(g_options.installDir, g_options.payloadDir, g_options.autostart, progress, error);
+        ok = InstallProduct(g_options.installDir, g_options.payloadDir, g_options.autostart, g_options.desktop,
+                            progress, error);
     }
     if (!ok) {
         Log(L"failed: %ls", error.c_str());
