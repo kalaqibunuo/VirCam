@@ -17,9 +17,8 @@ public:
 
     // Runs adb with the arguments; returns stdout and stderr merged, empty on failure or timeout.
     std::string Run(const std::vector<std::string>& args, int timeoutMs = 20000) const;
-    std::vector<AdbDevice> Devices() const;
+    std::vector<AdbDevice> Devices(int timeoutMs = 20000) const;
 
-    bool Install(const std::string& serial, const std::string& apkPath) const;
     bool StartApp(const std::string& serial, const std::string& component) const;
     // Creates `adb forward tcp:0 localabstract:<socket>`; returns the chosen port or -1.
     int Forward(const std::string& serial, const std::string& socketName) const;

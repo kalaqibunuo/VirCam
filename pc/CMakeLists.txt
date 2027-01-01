@@ -12,6 +12,7 @@ set(VIRCAM_MF_LIBS mfplat mf mfuuid mfreadwrite mfsensorgroup ole32)
 # ---- core: phone transport, decoding, frame distribution (no UI, no COM registration) ----
 add_library(vircam_core STATIC
     core/adb.cpp
+    core/autostart.cpp
     core/socket.cpp
     core/h264_decoder_mf.cpp
     core/frame_hub.cpp
@@ -53,6 +54,14 @@ target_compile_definitions(decode_test PRIVATE ${VIRCAM_DEFS})
 target_link_libraries(decode_test PRIVATE vircam_core mf mfuuid)
 
 # ---- tray app: notification-area icon + preview window (uses the same engine as the console host) ----
-add_executable(vircam_tray WIN32 tray/tray.cpp tray/tray.rc)
+add_executable(vircam_tray WIN32 tray/tray.cpp tray/guide_dialog.cpp tray/tray.rc)
 target_compile_definitions(vircam_tray PRIVATE ${VIRCAM_DEFS})
+target_link_options(vircam_tray PRIVATE "/MANIFEST:NO")
 target_link_libraries(vircam_tray PRIVATE vircam_core user32 gdi32 shell32)
+
+# ---- installer / uninstaller: copies the payload next to it, registers the media source (HKLM) ----
+add_executable(vircam_setup WIN32 installer/setup_main.cpp installer/setup.rc core/autostart.cpp)
+target_compile_definitions(vircam_setup PRIVATE ${VIRCAM_DEFS})
+target_include_directories(vircam_setup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_options(vircam_setup PRIVATE "/MANIFEST:NO")
+target_link_libraries(vircam_setup PRIVATE advapi32 shell32 ole32 uuid comctl32 user32 gdi32)

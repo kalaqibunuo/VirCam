@@ -115,11 +115,13 @@ public final class StreamService extends Service implements StreamServer.Listene
         for (StreamServer.Listener listener : listeners) {
             listener.onStatus(status);
         }
-        if (status.startsWith("streaming ")) { // "streaming back 1920x1080 @30 fps via <encoder>"
+        if (status.startsWith("正在推流 ")) { // "正在推流 后置 1920x1080 @30 fps，编码器 <encoder>"
             updateNotification(getString(R.string.notification_streaming) + " · "
-                    + status.substring("streaming ".length()).replaceAll(" via .*", ""), true);
+                    + status.substring("正在推流 ".length()).replaceAll("，编码器 .*", ""), true);
+        } else if (status.startsWith("正在监听")) {
+            updateNotification(getString(R.string.notification_waiting), true);
         }
-        // The per-second "sent N frames" lines are for the activity and logcat only.
+        // The per-second "已发送 ..." lines are for the activity and logcat only.
     }
 
     @Override
@@ -169,7 +171,9 @@ public final class StreamService extends Service implements StreamServer.Listene
                 new Intent(this, StreamService.class).setAction(ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         return new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setSmallIcon(R.drawable.ic_stat_vircam)
+                .setColor(getColor(R.color.accent))
+                .setCategory(Notification.CATEGORY_SERVICE)
                 .setContentTitle(getString(R.string.app_name))
                 .setContentText(text)
                 .setContentIntent(content)

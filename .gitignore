@@ -1,8 +1,10 @@
 ## Build outputs
 android/.gradle/
 android/**/build/
+android/keystore/
 pc/build/
 pc/build.log
+dist/
 *.iml
 
 ## Machine-specific

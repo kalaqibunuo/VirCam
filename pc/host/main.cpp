@@ -1,7 +1,7 @@
 // VirCam console host (development/CI). Everything real lives in vircam::HostEngine; this wrapper
 // parses command-line options and prints the engine's status as log lines.
 //
-//   vircam_host [--adb <adb.exe>] [--apk <vircam.apk>] [--serve <stopfile>] [--no-camera] [--color <flags>]
+//   vircam_host [--adb <adb.exe>] [--serve <stopfile>] [--no-camera] [--color <flags>]
 //               [--video <WxH[@fps]>] [--bitrate <kbps>] [--mirror] [--orientation <auto|0|90|180|270>]
 //               [--dump <file.h264>]
 // Picture settings default to the saved ones (HKCU\Software\VirCam); the options above override and re-save them.
@@ -53,16 +53,11 @@ int main(int argc, char** argv) {
         if (argument == "--adb" && !value.empty()) {
             options.adbPath = value;
             ++i;
-        } else if (argument == "--apk" && !value.empty()) {
-            options.apkPath = value;
-            ++i;
         } else if (argument == "--serve" && !value.empty()) {
             options.stopFile = value;
             ++i;
         } else if (argument == "--no-camera") {
             options.registerCamera = false;
-        } else if (argument == "--install") {
-            options.installAlways = true;
         } else if (argument == "--color" && !value.empty()) {
             options.colorFlags = static_cast<uint32_t>(strtoul(value.c_str(), nullptr, 0));
             ++i;
@@ -90,7 +85,7 @@ int main(int argc, char** argv) {
             ++i;
         } else {
             fprintf(stderr,
-                    "usage: vircam_host [--adb <adb.exe>] [--apk <vircam.apk>] [--install] [--serve <stopfile>] "
+                    "usage: vircam_host [--adb <adb.exe>] [--serve <stopfile>] "
                     "[--no-camera] [--color <flags>]\n");
             return 1;
         }

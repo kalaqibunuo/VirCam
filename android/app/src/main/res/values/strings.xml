@@ -1,12 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">VirCam</string>
-    <string name="switch_lens">Switch camera</string>
-    <string name="stop_service">Stop VirCam</string>
-    <string name="hint">Keep the phone connected over USB. The picture keeps flowing when you leave this screen or turn it off; stop it here or from the notification.</string>
-    <string name="notification_channel">VirCam status</string>
-    <string name="notification_starting">Starting…</string>
-    <string name="notification_waiting">Waiting for the PC</string>
-    <string name="notification_streaming">Streaming to the PC</string>
-    <string name="notification_stop">Stop</string>
+    <string name="app_tagline">手机摄像头，连上电脑即用</string>
+
+    <string name="stream_status_eyebrow">推流状态</string>
+    <string name="status_starting_title">正在启动 VirCam</string>
+    <string name="status_starting_detail">正在准备摄像头服务…</string>
+    <string name="status_waiting_title">等待电脑连接</string>
+    <string name="status_waiting_detail">USB 已就绪，请在电脑上打开 VirCam 开始推流。</string>
+    <string name="status_connecting_title">电脑已连接</string>
+    <string name="status_connecting_detail">正在启动摄像头画面…</string>
+    <string name="status_live_title">正在推流</string>
+    <string name="status_live_detail_fallback">正在通过 USB 向电脑传输画面。</string>
+    <string name="status_switching_title">正在切换摄像头</string>
+    <string name="status_switching_detail">正在重新启动画面传输…</string>
+    <string name="status_error_title">需要处理</string>
+
+    <string name="pill_starting">启动中</string>
+    <string name="pill_waiting">等待中</string>
+    <string name="pill_connecting">连接中</string>
+    <string name="pill_live">推流中</string>
+    <string name="pill_action">需处理</string>
+
+    <string name="activity_title">运行日志</string>
+    <string name="activity_subtitle">实时</string>
+
+    <string name="switch_lens">切换摄像头</string>
+    <string name="stop_service">停止推流</string>
+    <string name="hint">保持手机与电脑的 USB 连接。离开此页面或熄屏后，推流仍会继续。</string>
+    <string name="notification_channel">VirCam 推流状态</string>
+    <string name="notification_starting">正在启动…</string>
+    <string name="notification_waiting">等待电脑连接</string>
+    <string name="notification_streaming">正在向电脑推流</string>
+    <string name="notification_stop">停止</string>
 </resources>

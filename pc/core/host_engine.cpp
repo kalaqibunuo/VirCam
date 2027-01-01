@@ -327,10 +327,12 @@ void HostEngine::Run() {
             s.detail = "preparing the phone app";
         });
         const std::string installed = adb.Run({"-s", serial, "shell", "pm", "path", kAppPackage});
-        const bool missing = installed.find("package:") == std::string::npos;
-        if (!options_.apkPath.empty() && FileExists(options_.apkPath) && (missing || options_.installAlways)) {
-            UpdateStatus([&](HostStatus& s) { s.detail = "installing the phone app"; });
-            adb.Install(serial, options_.apkPath);
+        if (installed.find("package:") == std::string::npos) {
+            UpdateStatus([](HostStatus& s) {
+                s.detail = "phone app is not installed; install VirCam-Android.apk on the phone first";
+            });
+            Sleep(1000);
+            continue;
         }
         adb.Run({"-s", serial, "shell", "pm", "grant", kAppPackage, "android.permission.CAMERA"});
         // So the service's notification is visible from the very first run (Android 13+; harmless before).

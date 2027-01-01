@@ -135,9 +135,9 @@ final class CameraEncoder implements Closeable {
 
             startCamera(manager, cameraId, fpsRange, target);
 
-            listener.onStatus(String.format(Locale.US, "streaming %s %dx%d @%d fps via %s%s",
-                    settings.isFront() ? "front" : "back", output.getWidth(), output.getHeight(), actualFps,
-                    codec.getName(), renderer == null ? " (no rotation: GL unavailable)" : ""));
+            listener.onStatus(String.format(Locale.US, "正在推流 %s %dx%d @%d fps，编码器 %s%s",
+                    settings.isFront() ? "前置" : "后置", output.getWidth(), output.getHeight(), actualFps,
+                    codec.getName(), renderer == null ? "（GL 不可用，未旋转）" : ""));
             // The hello goes out from the drain thread once the encoder has announced its output format.
 
             while (!done.getAsBoolean() && !closed && !clientGone) {
@@ -555,7 +555,8 @@ final class CameraEncoder implements Closeable {
             }
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 MediaFormat outputFormat = running.getOutputFormat();
-                listener.onStatus("encoder output: " + outputFormat);
+                Log.i("VirCam", "encoder output: " + outputFormat);
+                listener.onStatus("编码器已就绪：" + running.getName());
                 try {
                     sendHello(outputFormat);
                 } catch (IOException | JSONException e) {
@@ -600,9 +601,9 @@ final class CameraEncoder implements Closeable {
 
             long now = System.nanoTime();
             if (now - lastReport >= 1_000_000_000L) {
-                listener.onStatus(String.format(Locale.US, "sent %d frames, %.1f fps, %.2f Mbps, capture->sent %.1f ms",
+                listener.onStatus(String.format(Locale.US, "已发送 %d 帧，%.1f fps，%.2f Mbps，采集到发送 %.1f ms",
                         encodedFrames, encodedFrames * 1_000_000_000.0 / (now - lastReport),
-                        encodedBytes * 8.0 / (now - lastReport) / 1000.0,
+                        encodedBytes * 8.0 * 1000.0 / (now - lastReport),
                         timedFrames == 0 ? 0.0 : latencySumUs / 1000.0 / timedFrames));
                 encodedFrames = 0;
                 encodedBytes = 0;

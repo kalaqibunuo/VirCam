@@ -1,7 +1,7 @@
 // VirCam tray app: a notification-area icon that runs the HostEngine in the background, plus a
 // preview window showing the phone camera picture. Left click (or the menu) toggles the preview.
 //
-//   vircam_tray [--adb <adb.exe>] [--apk <vircam.apk>]
+//   vircam_tray [--adb <adb.exe>]
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -15,7 +15,10 @@
 #include <shellapi.h>
 #include <objbase.h>
 
+#include "core/autostart.h"
 #include "core/host_engine.h"
+#include "tray/guide_dialog.h"
+#include "tray/tray_resources.h"
 
 using namespace vircam;
 
@@ -24,16 +27,19 @@ namespace {
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_STATUS = WM_APP + 2;
 constexpr UINT WM_APP_FRAME = WM_APP + 3;
+constexpr UINT WM_APP_GUIDE = WM_APP + 4;
 
 constexpr UINT kMenuTogglePreview = 101;
 constexpr UINT kMenuSwitchCamera = 102;
 constexpr UINT kMenuReconnect = 103;
 constexpr UINT kMenuExit = 104;
 constexpr UINT kMenuMirror = 105;
+constexpr UINT kMenuConnectionGuide = 106;
+constexpr UINT kMenuAutostart = 107;
 constexpr UINT kMenuResolutionFirst = 110;   // 110 + index into kResolutions
 constexpr UINT kMenuBitrateFirst = 120;      // 120 + index into kBitrates
 constexpr UINT kMenuOrientationFirst = 130;  // 130 + index into kOrientations
-constexpr UINT kIconId = 101;
+constexpr UINT kIconId = IDI_VIRCAM;
 
 struct Resolution { const wchar_t* label; uint32_t width; uint32_t height; };
 const Resolution kResolutions[] = {
@@ -65,6 +71,9 @@ std::vector<uint8_t> g_frame; // BGRA, top-down
 int g_frameWidth = 0;
 int g_frameHeight = 0;
 std::atomic<bool> g_previewVisible{false};
+std::string g_adbPath;
+
+std::wstring ExePath();
 
 HostStatus CurrentStatus() {
     std::lock_guard<std::mutex> lock(g_statusMutex);
@@ -336,6 +345,9 @@ void ShowTrayMenu() {
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuReconnect, L"重新连接手机");
+    AppendMenuW(menu, MF_STRING, kMenuConnectionGuide, L"连接助手…");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (IsAutostartEnabled() ? MF_CHECKED : 0), kMenuAutostart, L"开机自启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuExit, L"退出");
 
@@ -354,6 +366,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         return 0;
     }
     switch (message) {
+    case WM_APP_GUIDE:
+        ShowConnectionGuide(g_instance, g_adbPath);
+        return 0;
     case WM_APP_TRAY:
         if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
             TogglePreview();
@@ -388,6 +403,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
                 g_engine->Reconnect();
             }
             return 0;
+        case kMenuConnectionGuide:
+            ShowConnectionGuide(g_instance, g_adbPath);
+            return 0;
+        case kMenuAutostart: {
+            const bool enable = !IsAutostartEnabled();
+            if (!SetAutostart(enable, ExePath())) {
+                MessageBoxW(g_mainWindow, L"无法修改开机自启动设置，请检查注册表权限。", L"VirCam",
+                            MB_ICONERROR | MB_OK);
+            }
+            return 0;
+        }
         case kMenuExit:
             DestroyWindow(hwnd);
             return 0;
@@ -457,6 +483,26 @@ bool FileExistsW(const std::wstring& path) {
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+// True only the first time the tray starts for this Windows user; records that the guide was shown.
+bool TakeFirstRunGuide() {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\VirCam", 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    DWORD type = 0;
+    const bool first = RegQueryValueExW(key, L"GuideShown", nullptr, &type, reinterpret_cast<BYTE*>(&value), &size)
+            != ERROR_SUCCESS;
+    if (first) {
+        const DWORD one = 1;
+        RegSetValueExW(key, L"GuideShown", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
+    }
+    RegCloseKey(key);
+    return first;
+}
+
 std::string Narrow(const std::wstring& text) {
     const int length = WideCharToMultiByte(CP_ACP, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     std::string result(static_cast<size_t>(length), '\0');
@@ -474,10 +520,6 @@ HostOptions DefaultOptions() {
     } else if (const char* local = std::getenv("LOCALAPPDATA")) {
         options.adbPath = std::string(local) + "\\Android\\Sdk\\platform-tools\\adb.exe";
     }
-    const std::wstring localApk = directory + L"\\vircam.apk";
-    if (FileExistsW(localApk)) {
-        options.apkPath = Narrow(localApk);
-    }
     return options;
 }
 
@@ -490,8 +532,6 @@ void ApplyCommandLine(HostOptions& options) {
     for (int i = 1; i + 1 < count; ++i) {
         if (wcscmp(arguments[i], L"--adb") == 0) {
             options.adbPath = Narrow(arguments[++i]);
-        } else if (wcscmp(arguments[i], L"--apk") == 0) {
-            options.apkPath = Narrow(arguments[++i]);
         }
     }
     LocalFree(arguments);
@@ -534,8 +574,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     HostOptions options = DefaultOptions();
     ApplyCommandLine(options);
+    g_adbPath = options.adbPath;
     g_engine = new HostEngine(options, OnStatus, OnPreview);
     std::thread engineThread([] { g_engine->Run(); });
+    if (TakeFirstRunGuide()) {
+        PostMessageW(g_mainWindow, WM_APP_GUIDE, 0, 0);
+    }
 
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

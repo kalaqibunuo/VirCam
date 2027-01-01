@@ -106,9 +106,9 @@ std::string Adb::Run(const std::vector<std::string>& args, int timeoutMs) const 
     return output;
 }
 
-std::vector<AdbDevice> Adb::Devices() const {
+std::vector<AdbDevice> Adb::Devices(int timeoutMs) const {
     std::vector<AdbDevice> devices;
-    std::istringstream output(Run({"devices", "-l"}));
+    std::istringstream output(Run({"devices", "-l"}, timeoutMs));
 
     std::string line;
     while (std::getline(output, line) && line.rfind("List of devices attached", 0) != 0) {
@@ -129,11 +129,6 @@ std::vector<AdbDevice> Adb::Devices() const {
         devices.push_back(device);
     }
     return devices;
-}
-
-bool Adb::Install(const std::string& serial, const std::string& apkPath) const {
-    const std::string output = Run({"-s", serial, "install", "-r", apkPath}, 120000);
-    return output.find("Success") != std::string::npos;
 }
 
 bool Adb::StartApp(const std::string& serial, const std::string& component) const {

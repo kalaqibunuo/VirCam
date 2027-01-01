@@ -124,10 +124,10 @@ final class StreamServer implements Runnable {
         try {
             serverSocket = new LocalServerSocket(socketName);
         } catch (IOException e) {
-            listener.onStatus("cannot listen on localabstract:" + socketName + ": " + e);
+            listener.onStatus("无法监听 localabstract:" + socketName + "：" + e);
             return;
         }
-        listener.onStatus("listening on localabstract:" + socketName + " (waiting for the PC client)");
+        listener.onStatus("正在监听 localabstract:" + socketName + "（等待电脑连接）");
 
         while (!stopped) {
             LocalSocket client;
@@ -144,14 +144,14 @@ final class StreamServer implements Runnable {
             } finally {
                 closeQuietly(client);
                 listener.onClient(false);
-                listener.onStatus("client disconnected (listening on localabstract:" + socketName + ")");
+                listener.onStatus("电脑已断开（正在监听 localabstract:" + socketName + "）");
             }
         }
         closeQuietly(serverSocket);
     }
 
     private void serve(LocalSocket client) throws Exception {
-        listener.onStatus("client connected");
+        listener.onStatus("电脑已连接");
         AtomicBoolean clientClosed = new AtomicBoolean(false);
         PacketSink sink = new PacketSink(new BufferedOutputStream(client.getOutputStream(), 256 * 1024));
         InputStream commands = new BufferedInputStream(client.getInputStream());
@@ -178,8 +178,8 @@ final class StreamServer implements Runnable {
                 if (!current.isSwitchRequested() && !current.isRestartRequested()) {
                     break;
                 }
-                listener.onStatus("restarting the stream: " + settings.facingName() + " " + settings.width + "x"
-                        + settings.height + " @" + settings.fps);
+                listener.onStatus("正在切换摄像头：" + (settings.isFront() ? "前置" : "后置") + " " + settings.width
+                        + "x" + settings.height + " @" + settings.fps + " fps");
             }
         } finally {
             encoder = null;

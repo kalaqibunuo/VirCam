@@ -17,11 +17,9 @@ namespace vircam {
 
 struct HostOptions {
     std::string adbPath = "adb.exe";
-    std::string apkPath;              // installed on the phone if the app is missing or outdated
     std::string stopFile;             // optional (console/dev): stop when this file exists
     std::string dumpPath;             // optional (console/dev): write the received H.264 stream here
     bool registerCamera = true;       // create the MF virtual camera for this session
-    bool installAlways = false;       // reinstall apkPath on every connection (development) instead of only when missing
     uint32_t colorFlags = frame_wire::kColorFullRange; // fallback when the phone does not report its colour coding
     VideoSettings video;              // initial picture settings (normally from LoadSettings)
     const wchar_t* cameraName = L"VirCam";
@@ -47,7 +45,7 @@ struct HostStatus {
 // The engine behind both hosts (console vircam_host and the tray app):
 //   1. starts the frame hub (named pipe) that serves frames to the MF media source,
 //   2. registers the virtual camera with MFCreateVirtualCamera (session lifetime, current user),
-//   3. drives adb (install/launch the phone app, forward the socket) and keeps the tunnel up,
+//   3. drives adb (launch the phone app, forward the socket) and keeps the tunnel up,
 //   4. decodes the phone's H.264 and publishes NV12 frames (+ optional BGRA preview frames).
 // Run() blocks; call it on a worker thread.
 class HostEngine {

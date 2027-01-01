@@ -19,13 +19,26 @@
 
 ## 快速开始
 
+### 使用安装包
+
+1. 解压 `VirCam-<版本>-win-x64.zip`，运行 `VirCamSetup.exe`（需要管理员权限）；向导中可自行修改安装路径，或勾选“开机自动启动 VirCam”。安装程序会注册虚拟摄像头，并把托盘程序、媒体源 DLL 和 adb 工具装好。
+2. 在手机上安装解压目录中的 `VirCam-Android.apk`（需要允许安装未知来源应用；若从旧 debug 签名版本升级，需先卸载旧版）。手机端 App 不会由电脑自动安装或更新。
+3. 从开始菜单启动 VirCam，任务栏通知区域出现图标；手机用数据线连接电脑。首次启动会自动弹出「连接助手」，按提示完成 USB 调试授权和连接模式设置。
+4. 手机提示“允许 USB 调试”时点“允许”；Android 10 以上在 USB 连接方式中选择“传输文件”。托盘会拉起手机端 App（锁屏状态下也会亮屏显示）。
+5. 打开相机 / 浏览器 / 腾讯会议，摄像头选择 **「VirCam (Windows 虚拟摄像头)」**。
+6. 手机可以直接按 Home 切到后台，或者按电源键熄屏，画面都会继续。手机通知栏会有一个 VirCam 常驻通知，上面有「停止」按钮可以停止。
+
+托盘启动时会自动完成：注册虚拟摄像头 → 拉起手机上已安装的 VirCam App → 启动手机端前台服务 → 建立 USB 隧道 → 开始推流。断开后会自动重连；如果手机上未安装 App，连接助手和托盘状态会提示先安装 `VirCam-Android.apk`。
+
+卸载入口在“设置 → 应用 → 已安装的应用 → VirCam”；卸载时会自动停止托盘、注销虚拟摄像头并清理开机自启、快捷方式和安装目录，手机上的 App 保留。
+
+### 开发运行
+
 1. 手机用数据线连接电脑，USB 调试已授权。
 2. 双击 `run-tray.cmd`（或见下方「从命令行运行」）。
 3. 等几秒，任务栏通知区域出现 VirCam 图标，手机上的 VirCam App 会自动被拉到前台（锁屏状态下也会亮屏显示）。
 4. 打开相机 / 浏览器 / 腾讯会议，摄像头选择 **「VirCam (Windows 虚拟摄像头)」**。
 5. 手机可以直接按 Home 切到后台，或者按电源键熄屏，画面都会继续。手机通知栏会有一个 VirCam 常驻通知，上面有「Stop」按钮可以停止。
-
-托盘启动时会自动完成：注册虚拟摄像头 → 在手机上安装并启动 App（App 缺失时）→ 启动手机端前台服务 → 建立 USB 隧道 → 开始推流。断开后会自动重连。
 
 手机重启之后，第一次需要解锁一次（App 要在前台才能启动前台服务），之后就不需要了。
 
@@ -41,6 +54,8 @@
 | 右键 → 码率 | 自动 / 4 / 8 / 16 Mbps |
 | 右键 → 画面方向 | 自动跟随手机方向，或固定为某个方向 |
 | 右键 → 重新连接手机 | 手动断开并重连 |
+| 右键 → 连接助手… | 检查手机连接状态，给出 USB 调试、传输文件模式和 ADB 驱动的排查步骤 |
+| 右键 → 开机自启动 | 勾选/取消登录 Windows 后自动启动托盘（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`） |
 | 右键 → 退出 | 停止并注销虚拟摄像头 |
 
 「分辨率 / 码率 / 镜像 / 画面方向」是电脑侧的设置，会被记住（注册表 `HKCU\Software\VirCam`），下次启动沿用；手机端也会记住，所以重连后不会退回默认值。
@@ -52,22 +67,21 @@
 ## 从命令行运行
 
 ```
-pc\build\Release\vircam_tray.exe --adb <adb.exe 路径> --apk <vircam.apk 路径>
+pc\build\Release\vircam_tray.exe --adb <adb.exe 路径>
 ```
 
-`--adb` 和 `--apk` 可省略：程序会先找同目录下的 `adb.exe` 和 `vircam.apk`，再找 Android SDK 默认位置。
+`--adb` 可省略：程序会先找同目录下的 `adb.exe`，再找 Android SDK 默认位置。手机端 APK 需要自行安装。
 
 调试时可以用控制台宿主，能看到实时日志（帧率、码率、延迟、连接状态）。它和托盘**二选一**，不要同时运行：
 
 ```
-pc\build\Release\vircam_host.exe --adb <adb.exe> --apk <vircam.apk>
+pc\build\Release\vircam_host.exe --adb <adb.exe>
 ```
 
 按 Ctrl+C 退出。可选参数：
 
 | 参数 | 作用 |
 |---|---|
-| `--install` | 每次连接都重装 APK（开发用） |
 | `--no-camera` | 不注册虚拟摄像头，只看日志 |
 | `--serve <文件>` | 该文件出现时退出 |
 | `--video <宽x高[@帧率]>` | 例如 `1280x720`、`1920x1080@60`（帧率取手机支持的最接近值） |
@@ -100,7 +114,7 @@ pc\build\Release\vircam_host.exe --adb <adb.exe> --apk <vircam.apk>
 pc\tools\build.cmd Release
 ```
 
-产物在 `pc\build\Release\`：`vircam_tray.exe`、`vircam_host.exe`、`vircam_source.dll`，以及调试工具 `vcam_probe.exe`、`decode_test.exe`。
+产物在 `pc\build\Release\`：`vircam_tray.exe`、`vircam_host.exe`、`vircam_source.dll`、`vircam_setup.exe`，以及调试工具 `vcam_probe.exe`、`decode_test.exe`。
 
 重新构建前先退出正在运行的托盘或宿主，否则 `vircam_source.dll` 被占用会导致链接失败。
 
@@ -118,7 +132,45 @@ JAVA_HOME=<JDK 路径> bash android\tools\build-debug.sh
 adb install -r android\app\build\manual\vircam-debug.apk
 ```
 
-托盘只在 App 缺失时才自动安装，更新 App 后需要手动安装并重启托盘。
+手机端 App 一律通过 USB 调试手动安装（例如 `adb install -r ...`），PC 端不会自动安装或更新 APK；更新开发 APK 后需要重新安装并重启托盘。
+
+### 发布打包
+
+Android 发布签名密钥（只需生成一次；密钥位于 `android/keystore/`，不会被 git 跟踪，请自行备份）：
+
+```
+bash android\tools\create-keystore.sh <keystore密码> [别名，默认 vircam]
+VIRCAM_KEYSTORE_PASS=<keystore密码> bash android\tools\build-release.sh
+```
+
+产物在 `android\app\build\release\vircam-release.apk`。可用环境变量 `VIRCAM_KEYSTORE`、`VIRCAM_KEY_ALIAS`、`VIRCAM_KEY_PASS`、`VIRCAM_VERSION_NAME`、`VIRCAM_VERSION_CODE` 覆盖默认值。注意：Android 只有使用同一签名密钥才能覆盖升级；从旧 debug 签名版本切到正式签名时，需要先卸载手机上的旧 App 一次。
+
+一键打包（构建 PC、构建 release APK、收集 adb 工具与许可声明、生成安装目录与 ZIP）：
+
+```
+set VIRCAM_KEYSTORE_PASS=<keystore密码>
+pc\tools\package.cmd
+```
+
+产物在 `dist\VirCam-0.1.0\`（`VirCamSetup.exe`、`payload\` 和独立的 `VirCam-Android.apk`）和 `dist\VirCam-0.1.0-win-x64.zip`。`VirCam-Android.apk` 需要单独安装到手机，不进入 `payload\`、不由 PC 自动安装。可选参数：`-SkipPcBuild`、`-SkipAndroidBuild`、`-ApkPath <apk>`、`-PlatformTools <platform-tools目录>`。adb 及 `AdbWinApi.dll`、`AdbWinUsbApi.dll`、`NOTICE.txt` 从 Android SDK 的 platform-tools 收集，许可文本随包放在 `adb-NOTICE.txt`。
+
+安装包支持 GUI 和静默模式：
+
+```
+VirCamSetup.exe /S [/DIR=<目录>] [/AUTOSTART|/NOAUTOSTART] [/LOG=<日志文件>]
+<安装目录>\uninstall.exe /uninstall [/S]
+```
+
+静默模式日志默认写到 `%TEMP%\VirCamSetup.log`。安装/卸载时会自动停止正在运行的托盘，并临时暂停再恢复 Windows Camera Frame Server 服务，以便立即替换或删除被占用的 `vircam_source.dll`。
+
+PC 文件默认不签名；配置证书后打包脚本会用 `signtool` 签名 `VirCamSetup.exe`、`vircam_tray.exe`、`vircam_source.dll`：
+
+```
+set VIRCAM_CERT_PFX=<证书.pfx路径>
+set VIRCAM_CERT_PASSWORD=<证书密码>
+set VIRCAM_TIMESTAMP_URL=<可选，时间戳服务器 URL>
+pc\tools\package.cmd
+```
 
 ## 项目结构
 
@@ -132,18 +184,22 @@ android/                  手机 App（Java）
     CameraEncoder.java    Camera2 → GL → MediaCodec 编码管线
     GlRenderer.java       把相机画面旋转/镜像后画到编码器输入 Surface
     DeviceOrientation.java 加速度计判断手机握持方向
-  tools/build-debug.sh    无 Gradle 构建脚本
+  tools/build-debug.sh    无 Gradle 调试构建脚本
+  tools/build-release.sh  无 Gradle 发布构建脚本（正式密钥签名）
+  tools/create-keystore.sh 生成本地发布 keystore
 
 pc/                       电脑端（C++20）
-  common/                 协议定义（protocol.h 帧格式、frame_wire.h 帧分发消息）
-  core/                   adb 控制、socket、MF H.264 解码、SPS VUI 解析、帧分发（命名管道）、设置、HostEngine
+  common/                 协议定义（protocol.h 帧格式、frame_wire.h 帧分发消息、version.h 版本号）
+  core/                   adb 控制、开机自启、socket、MF H.264 解码、SPS VUI 解析、帧分发（命名管道）、设置、HostEngine
   source/                 MF 虚拟摄像头媒体源 DLL（Activator / MediaSource / MediaStream / FrameClient）
   host/                   控制台宿主 vircam_host.exe
-  tray/                   托盘程序 vircam_tray.exe
-  tools/                  build.cmd、vcam_probe（枚举/抓帧）、decode_test（解码延迟测试）
+  tray/                   托盘程序 vircam_tray.exe、连接助手对话框、托盘资源与 Manifest
+  installer/              安装/卸载程序 vircam_setup.exe（GUI/静默、自选路径、DLL 注册、快捷方式、自启）
+  tools/                  build.cmd、package.ps1/.cmd（分发打包与签名）、vcam_probe、decode_test
   CMakeLists.txt
 
-run-tray.cmd              一键启动托盘
+run-tray.cmd              开发用一键启动托盘
+dist/                     打包产物（git 忽略）
 ```
 
 ## 工作原理
@@ -184,6 +240,13 @@ run-tray.cmd              一键启动托盘
 | 运行中切换分辨率 | ✅ 正在采集的程序不中断（1080p→720p 实测），新开的程序得到新尺寸 |
 | 方向、比例、镜像 | ✅ 以后置摄像头前的魔方为参照验证：后置/前置、竖持/横持（顶部朝左、朝右）、强制固定方向，画面都正、魔方为正方形、红绿黄顺序正确（前置为照片式非镜像） |
 | 重连后记忆设置 | ✅ 摄像头/分辨率/镜像/方向都保持 |
+| 安装包（GUI / 静默） | ✅ 可自选安装路径；注册虚拟摄像头、创建开始菜单快捷方式和卸载项；覆盖安装时自动停止托盘并正确替换 DLL |
+| 卸载 | ✅ GUI 和静默卸载均清理安装目录、COM 注册、卸载项、快捷方式和开机自启 |
+| 连接助手 | ✅ 首次启动自动弹出，正确检测已授权设备并给出指引 |
+| 开机自启 | ✅ 安装器写入与托盘菜单切换均正常，卸载时移除 |
+| 手机端 App 单独安装 | ✅ 发行包提供独立 `VirCam-Android.apk`，PC 端不自动安装；手机未安装时托盘给出明确提示 |
+| 发布 APK 签名 | ✅ `build-release.sh` 使用非 debug 密钥签名，`apksigner verify` 通过 |
+| PC 签名流水线 | ✅ 使用临时自签名证书验证 `signtool` 签名成功（正式证书未提供） |
 | 测试设备 | vivo V2352A（Android 16），Windows 11 build 26300 |
 
 ## 已知限制
@@ -194,7 +257,7 @@ run-tray.cmd              一键启动托盘
 - 输出尺寸只有横屏（16:9 / 4:3）：Windows 的 DirectShow 兼容层不能正确处理竖屏尺寸（画面会被拉斜），所以竖握手机时画面是居中的 9:16 加两侧黑边。
 - 平放的手机无法判断「哪边朝上」，会沿用最后一次判断出的方向（开机后默认按「竖屏正向」）。需要固定方向时在托盘菜单「画面方向」里指定。
 - 同一个虚拟摄像头同时只能被一个程序使用（Windows 默认的相机独占；实测第二个程序打开时两个都拿不到画面）。新版 Windows 11 在「设置 → 蓝牙和其他设备 → 相机 → VirCam → 高级设置」里有「允许多个应用同时使用相机」的开关，打开后可同时使用（本机未验证）。
-- 尚未打包为安装包，`adb.exe`、APK 需要手动指定或放在 exe 同目录。
+- 发行包包含 adb 和独立的手机端 APK，APK 需手动安装；若以旧 debug 签名版本升级到 release 签名版本，需要先在手机上卸载一次旧 App。仓库不包含正式 Android keystore 和 PC 代码签名证书，公开分发前需自行生成并配置（见「发布打包」）。
 - 只支持一台手机同时连接（自动选第一台已授权的）。
 
 ## 开发笔记
@@ -216,10 +279,12 @@ adb logcat -s VirCam                    手机端日志（每秒一行：fps、�
 
 媒体源 DLL 的日志在 `C:\ProgramData\VirCam\logs\source-<pid>.log`，排查 Frame Server 侧的问题时看这里。
 
+安装/卸载程序排查日志：GUI 模式可传 `/LOG=<文件>`，静默模式默认写到 `%TEMP%\VirCamSetup.log`；首次启动的连接助手状态记录在 `HKCU\Software\VirCam\GuideShown`。
+
 ## 路线图
 
 - [x] M0 技术验证：传输、编码、虚拟摄像头可行性
 - [x] M1 可用版本：完整链路、托盘程序、相机与会议软件验收
 - [x] M2 稳定与体验：前台服务（后台/熄屏不断流）、记忆设置、分辨率/码率/镜像/画面方向、竖屏自动旋转
-- [ ] M3 可分发：安装包、ADB 驱动引导、代码签名、开机自启
+- [x] M3 可分发：安装/卸载程序（自选安装路径）、ADB 与驱动引导、开机自启、独立 APK 分发、发布打包与签名支持
 - [ ] M4 扩展：USB 网络共享备选通道等

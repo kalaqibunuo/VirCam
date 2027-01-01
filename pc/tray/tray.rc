@@ -1,3 +1,21 @@
+#pragma code_page(65001)
 #include <windows.h>
+#include "tray_resources.h"
 
-101 ICON "vircam.ico"
+IDI_VIRCAM ICON "vircam.ico"
+1 24 "tray.manifest"
+
+IDD_CONNECTION_GUIDE DIALOGEX 0, 0, 330, 252
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "连接助手"
+FONT 9, "Microsoft YaHei UI", 400, 0, 0x86
+BEGIN
+    LTEXT           "连接助手", IDC_GUIDE_TITLE, 14, 12, 300, 18
+    LTEXT           "按下面几步准备手机；手机端 App 需单独安装随包的 VirCam-Android.apk。", IDC_GUIDE_INTRO, 14, 34, 302, 14
+    LTEXT           "1. 在手机上安装发行包中的 VirCam-Android.apk（允许安装未知应用；签名不同时需先卸载旧版）。\n2. 用支持数据传输的 USB 数据线连接手机和电脑。\n3. 在手机“设置 → 关于手机”中连续点击“版本号”开启开发者选项，再打开“USB 调试”。", IDC_GUIDE_STEPS, 14, 52, 302, 54
+    LTEXT           "4. 手机弹出“允许 USB 调试”时点击“允许”；Android 10 以上请把 USB 连接方式设为“传输文件”。\n5. 如果设备管理器中出现带黄色感叹号的 Android 设备，请安装手机厂商的 USB 驱动或 Google USB Driver，然后重新插拔数据线。", IDC_GUIDE_STEPS2, 14, 108, 302, 36
+    LTEXT           "正在检测手机连接…", IDC_GUIDE_STATUS, 14, 148, 302, 40
+    PUSHBUTTON      "重新检测", IDC_GUIDE_REFRESH, 14, 226, 58, 15
+    PUSHBUTTON      "打开设备管理器", IDC_GUIDE_DEVICEMGR, 78, 226, 76, 15
+    DEFPUSHBUTTON   "关闭", IDCANCEL, 262, 226, 54, 15
+END
